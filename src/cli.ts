@@ -1,30 +1,49 @@
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 
 export type Run = (command: string, args: string[], input: string, signal: AbortSignal) => Promise<string>
 export type Ask = (prompt: string, signal: AbortSignal) => Promise<string>
 
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 const TIMEOUT_MS = 180_000
-const isUuid = (id: unknown) => typeof id === 'string' && UUID.test(id)
+export const isUuid = (id: unknown) => typeof id === 'string' && UUID.test(id)
 
-export function createClaude(persona: string, run: Run): Ask {
-  let session: string | undefined
+export type SessionStore = { session?: string }
+
+// The CLI deleted or never had this session. The room retries with a replay on a fresh one.
+function sessionGone(error: unknown, store: SessionStore, resumed: string | undefined, missing: RegExp) {
+  const stderr = (error as { stderr?: unknown } | null)?.stderr
+  if (!resumed || typeof stderr !== 'string' || !missing.test(stderr)) return error
+  if (store.session === resumed) delete store.session
+  const gone = new Error('session ของ CLI หายไปแล้ว')
+  gone.name = 'SessionGone'
+  return gone
+}
+
+export function createClaude(persona: string, run: Run, store: SessionStore = {}): Ask {
   return async (prompt, signal) => {
+    const session = isUuid(store.session) ? store.session : undefined
     const args = [
       '-p', '--output-format', 'json', '--tools', '', '--strict-mcp-config',
       '--setting-sources', '', '--system-prompt', persona,
       ...(session ? ['--resume', session] : []),
     ]
-    const reply = JSON.parse(await run('claude', args, prompt, signal))
+    let output: string
+    try {
+      output = await run('claude', args, prompt, signal)
+    } catch (error) {
+      throw sessionGone(error, store, session, /No conversation found with session ID/)
+    }
+    const reply = JSON.parse(output)
     if (reply.is_error || !reply.result || !isUuid(reply.session_id)) throw new Error('Claude ตอบกลับไม่สมบูรณ์')
-    session = reply.session_id
+    store.session = reply.session_id
     return reply.result
   }
 }
 
-export function createCodex(persona: string, run: Run): Ask {
-  let session: string | undefined
+export function createCodex(persona: string, run: Run, store: SessionStore = {}): Ask {
   return async (prompt, signal) => {
+    // Restored from disk and passed through a shell on Windows, so only a UUID may reach the command line.
+    const session = isUuid(store.session) ? store.session : undefined
     const args = [
       'exec', '--json', '-s', 'read-only', '--skip-git-repo-check', '--ignore-user-config',
       '--disable', 'shell_tool', '--disable', 'apps', '--disable', 'plugins',
@@ -32,7 +51,12 @@ export function createCodex(persona: string, run: Run): Ask {
       '-c', 'approval_policy=never', '-c', 'agents.enabled=false',
       ...(session ? ['resume', session] : []), '-',
     ]
-    const output = await run('codex', args, session ? prompt : `${persona}\n\n${prompt}`, signal)
+    let output: string
+    try {
+      output = await run('codex', args, session ? prompt : `${persona}\n\n${prompt}`, signal)
+    } catch (error) {
+      throw sessionGone(error, store, session, /no rollout found for thread id/)
+    }
     let thread = session
     let answer = ''
     let completed = false
@@ -45,14 +69,28 @@ export function createCodex(persona: string, run: Run): Ask {
     }
     // The id goes back through a shell on Windows, so accept nothing but a UUID.
     if (!completed || !answer || !isUuid(thread)) throw new Error('Codex ตอบกลับไม่สมบูรณ์')
-    session = thread
+    store.session = thread
     return answer
   }
 }
 
 export function childEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const { CLAUDE_BOT_TOKEN, CODEX_BOT_TOKEN, CLAUDECODE, ...rest } = env
+  // A nested claude refuses to start when it sees its parent's marker.
+  const { CLAUDECODE, ...rest } = env
   return rest
+}
+
+const children = new Set<ChildProcess>()
+
+function killTree(child: ChildProcess) {
+  // Killing only the shell would leave the real CLI running.
+  if (process.platform === 'win32' && child.pid) spawnSync('taskkill', ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true, env: childEnv(process.env) })
+  else child.kill()
+}
+
+// Synchronous, so it finishes before the process exits and no CLI keeps burning quota.
+export function killChildren() {
+  for (const child of children) killTree(child)
 }
 
 export function createRun(cwd: string): Run {
@@ -65,9 +103,11 @@ export function createRun(cwd: string): Run {
     const child = windows && command === 'codex'
       ? spawn([command, ...args].join(' '), { ...options, shell: true })
       : spawn(command, args, options)
+    children.add(child)
     let stdout = ''
+    let stderr = ''
     child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk })
-    child.stderr.resume()
+    child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk })
     child.stdin.on('error', () => {})
     child.stdin.end(input)
     const kill = () => {
@@ -81,23 +121,11 @@ export function createRun(cwd: string): Run {
     child.on('close', code => {
       // Windows reuses pids, so a late abort could kill an unrelated process.
       signal.removeEventListener('abort', kill)
+      children.delete(child)
       if (code === 0) resolve(stdout)
-      else reject(new Error(`${command} exit ${code}`))
+      // stderr stays on the error for SessionGone detection. Logs print only the name.
+      else reject(Object.assign(new Error(`${command} exit ${code}`), { stderr }))
     })
   })
 }
 
-export function withTyping(ask: Ask, typing: () => Promise<unknown>): Ask {
-  return async (prompt, signal) => {
-    const show = () => { typing().catch(() => {}) }
-    show()
-    // Telegram clears the status after 5 seconds.
-    const timer = setInterval(show, 4000)
-    signal.addEventListener('abort', () => clearInterval(timer), { once: true })
-    try {
-      return await ask(prompt, signal)
-    } finally {
-      clearInterval(timer)
-    }
-  }
-}

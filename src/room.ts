@@ -1,29 +1,25 @@
 export type Agent = {
   name: string
   aliases: string[]
-  botId: number
   ask(prompt: string, signal: AbortSignal): Promise<string>
   send(text: string): Promise<void>
 }
 
-export type Incoming = {
-  chatId: number
-  fromId: number
-  messageId: number
-  text: string
-  replyToId?: number
-}
+export type Incoming = { text: string }
+
+export type Line = { name: string; text: string }
 
 export type RoomOptions = {
-  ownerId: number
-  chatId: number
   everyone: string[]
   maxReplies: number
   agents: Agent[]
   usage(): Promise<string>
+  history?: Line[]
+  seen?: Record<string, number>
+  save?(history: Line[], seen: Record<string, number>): void
 }
 
-const LIMIT = 4096
+const REPLAY_LINES = 50
 
 function startsWithName(text: string, names: string[]) {
   const start = text.replace(/^[\s@]+/, '').toLowerCase()
@@ -34,17 +30,6 @@ function startsWithName(text: string, names: string[]) {
   })
 }
 
-function split(text: string) {
-  const parts: string[] = []
-  while (text.length > LIMIT) {
-    const cutsPair = /[\uD800-\uDBFF]/.test(text[LIMIT - 1]) && /[\uDC00-\uDFFF]/.test(text[LIMIT])
-    const end = cutsPair ? LIMIT - 1 : LIMIT
-    parts.push(text.slice(0, end))
-    text = text.slice(end)
-  }
-  return [...parts, text]
-}
-
 function unlessStopped<T>(work: Promise<T>, signal?: AbortSignal) {
   if (!signal) return work
   const stopped = new Promise<never>((_, reject) =>
@@ -52,49 +37,78 @@ function unlessStopped<T>(work: Promise<T>, signal?: AbortSignal) {
   return Promise.race([work, stopped])
 }
 
-export function createRoom({ ownerId, chatId, everyone, maxReplies, agents, usage }: RoomOptions) {
-  // shortcut: history lives in memory and is lost on restart, store it when Phase 1 adds a database.
-  const history: { name: string; text: string }[] = []
+export function createRoom({ everyone, maxReplies, agents, usage, save, ...options }: RoomOptions) {
+  const saved = options.seen ?? {}
+  const history = [...options.history ?? []]
   const seen = new Map<Agent, number>()
+  // Agents whose CLI session already holds the chat up to seen. Others need a replay.
+  const caughtUp = new Set<Agent>()
+  for (const agent of agents) {
+    if (!Object.hasOwn(saved, agent.name)) continue
+    seen.set(agent, saved[agent.name])
+    caughtUp.add(agent)
+  }
   const jobs = new Set<AbortController>()
-  let lastId = 0
   let tail = Promise.resolve()
 
-  async function say(agent: Agent, text: string, signal?: AbortSignal) {
+  function persist() {
     try {
-      for (const part of split(text)) {
-        if (signal?.aborted) return false
-        await unlessStopped(agent.send(part), signal)
-      }
+      save?.(history, Object.fromEntries([...caughtUp].map(agent => [agent.name, seen.get(agent)!])))
+    } catch {
+      console.error('บันทึกประวัติไม่สำเร็จ')
+    }
+  }
+
+  function remember(line: Line) {
+    history.push(line)
+    persist()
+  }
+
+  async function say(agent: Agent, text: string, signal?: AbortSignal) {
+    if (signal?.aborted) return false
+    try {
+      await unlessStopped(agent.send(text), signal)
       return true
     } catch {
-      if (!signal?.aborted) console.error(`${agent.name}: ส่งข้อความเข้า Telegram ไม่สำเร็จ`)
+      if (!signal?.aborted) console.error(`${agent.name}: แสดงข้อความไม่สำเร็จ`)
       return false
     }
   }
 
   async function ask(agent: Agent, signal: AbortSignal) {
+    const replay = !caughtUp.has(agent)
     const end = history.length
-    const prompt = history
-      .slice(seen.get(agent) ?? 0)
-      .filter(line => line.name !== agent.name)
+    const lines = replay
+      ? history.slice(-REPLAY_LINES)
+      : history.slice(seen.get(agent) ?? 0).filter(line => line.name !== agent.name)
+    const prompt = lines
       .map(line => `${line.name}: ${line.text}`)
       .join('\n')
-    const answer = await unlessStopped(agent.ask(prompt, signal), signal)
+    let answer: string
+    try {
+      answer = await unlessStopped(agent.ask(prompt, signal), signal)
+    } catch (error) {
+      if (replay || !(error instanceof Error && error.name === 'SessionGone')) throw error
+      // The CLI lost its session: start a fresh one with the replay, within the same reply.
+      caughtUp.delete(agent)
+      seen.delete(agent)
+      return ask(agent, signal)
+    }
     seen.set(agent, end)
+    caughtUp.add(agent)
+    persist()
     return answer
   }
 
-  function pickAgents({ text, replyToId }: Incoming) {
+  function pickAgents({ text }: Incoming) {
     const named = agents.filter(agent => startsWithName(text, agent.aliases)).slice(0, 1)
     if (named.length) return named
-    if (startsWithName(text, everyone)) return [...agents]
-    return agents.filter(agent => agent.botId === replyToId)
+    return startsWithName(text, everyone) ? [...agents] : []
   }
 
   async function handle(message: Incoming, signal: AbortSignal) {
     if (signal.aborted) return
-    history.push({ name: 'Tor', text: message.text })
+    remember({ name: 'Tor', text: message.text })
     const queue = pickAgents(message)
     for (let calls = 0; calls < maxReplies && queue.length && !signal.aborted; calls++) {
       const agent = queue.shift()!
@@ -109,7 +123,7 @@ export function createRoom({ ownerId, chatId, everyone, maxReplies, agents, usag
         continue
       }
       if (!await say(agent, answer, signal)) continue
-      history.push({ name: agent.name, text: answer })
+      remember({ name: agent.name, text: answer })
       // AIs tend to hand over in their closing line, not only in the opening one.
       const lastLine = answer.trimEnd().split('\n').at(-1)!
       const next = agents.find(other => other !== agent
@@ -120,14 +134,12 @@ export function createRoom({ ownerId, chatId, everyone, maxReplies, agents, usag
 
   return {
     async receive(message: Incoming): Promise<void> {
-      if (message.fromId !== ownerId || message.chatId !== chatId || message.messageId <= lastId) return
-      lastId = message.messageId
-      if (/^\/stop(@\w+)?(\s|$)/i.test(message.text)) {
+      if (/^\/stop(\s|$)/i.test(message.text)) {
         for (const job of jobs) job.abort()
         await say(agents[0], 'หยุดแล้ว')
         return
       }
-      if (/^\/usage(@\w+)?(\s|$)/i.test(message.text)) {
+      if (/^\/usage(\s|$)/i.test(message.text)) {
         await say(agents[0], await usage().catch(() => 'ดู usage ไม่ได้ตอนนี้'))
         return
       }

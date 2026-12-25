@@ -1,4 +1,4 @@
-import { expect, it, vi } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { childEnv, createClaude, createCodex, type Run } from '../src/cli.ts'
 
 const persona = 'persona-unique'
@@ -129,12 +129,94 @@ it.each(['Claude','Codex'])('C7 %s propagates run rejection and retains session'
   await verifyResume()
 })
 
-it('C6 removes only restricted variables from a copy', () => {
-  const env = { CLAUDE_BOT_TOKEN:'fake1', CODEX_BOT_TOKEN:'fake2', CLAUDECODE:'1',
-    PATH:'fake-path', OTHER_TOKEN:'fake3', EMPTY:'' }
+const missingClaude = 'No conversation found with session ID'
+const missingCodex = 'no rollout found for thread id'
+describe.each([
+  { name: 'Claude', create: createClaude, output: claude(), flag: '--resume', missing: missingClaude, wrong: missingCodex },
+  { name: 'Codex', create: createCodex, output: codex, flag: 'resume', missing: missingCodex, wrong: missingClaude },
+])('$name', ({ create, output, flag, missing, wrong }) => {
+  it('S1 resumes on first call and stores the returned id for the next process', async () => {
+    const store = { session: other }
+    const run = vi.fn<Run>().mockResolvedValue(output)
+    expect(await create(persona, run, store)(prompt, signal)).toBe('answer')
+    pair(run.mock.calls[0][1], flag, other)
+    expect(run.mock.calls[0][2]).toBe(prompt)
+    expect(store.session).toBe(id)
+    await create(persona, run, store)('next', signal)
+    pair(run.mock.calls[1][1], flag, id)
+  })
+
+  it('S1 populates an empty store only after a valid reply', async () => {
+    const store = {}
+    const run = vi.fn<Run>().mockResolvedValueOnce('{').mockResolvedValue(output)
+    const ask = create(persona, run, store)
+    await expect(ask(prompt, signal)).rejects.toBeDefined()
+    expect(store).not.toHaveProperty('session')
+    await ask(prompt, signal)
+    expect(store).toEqual({ session: id })
+  })
+
+  const missingError = () => Object.assign(Error('exit 1'), { stderr: 'PRIVATE: ' + missing + ': ' + id + '\n' })
+  it('S2 clears a missing session, redacts stderr and starts fresh on the same ask', async () => {
+    const store = { session: id }
+    const run = vi.fn<Run>().mockRejectedValueOnce(missingError()).mockResolvedValue(output)
+    const ask = create(persona, run, store)
+    await expect(ask(prompt, signal)).rejects.toMatchObject({
+      name: 'SessionGone', message: expect.not.stringMatching(/PRIVATE|No conversation found|no rollout found/),
+    })
+    expect(store).not.toHaveProperty('session')
+    await ask('retry', signal)
+    expect(run.mock.calls[1][1]).not.toContain(flag)
+    if (flag === 'resume') expect(run.mock.calls[1][2]).toContain(persona)
+    expect(store.session).toBe(id)
+  })
+
+  it('S2 also reports SessionGone when resuming a session created without a store', async () => {
+    const run = vi.fn<Run>().mockResolvedValue(output)
+    const ask = create(persona, run)
+    await ask(prompt, signal)
+    run.mockRejectedValueOnce(missingError())
+    await expect(ask('next', signal)).rejects.toMatchObject({ name: 'SessionGone' })
+    await ask('retry', signal)
+    expect(run.mock.calls[2][1]).not.toContain(flag)
+  })
+
+  it('S2 C7 matches only this CLI stderr on resume and preserves other failures', async () => {
+    const store = { session: id }
+    const failure = Object.assign(Error(missing), { stderr: wrong })
+    const run = vi.fn<Run>().mockResolvedValue(output)
+    const ask = create(persona, run, store)
+    await ask(prompt, signal)
+    run.mockRejectedValueOnce(failure)
+    await expect(ask(prompt, signal)).rejects.toBe(failure)
+    expect(store.session).toBe(id)
+    await ask('retry', signal)
+    pair(run.mock.calls[2][1], flag, id)
+  })
+
+  it('S2 propagates even matching stderr without a resume', async () => {
+    const gone = missingError()
+    const run = vi.fn<Run>().mockRejectedValue(gone)
+    await expect(create(persona, run, {})(prompt, signal)).rejects.toBe(gone)
+    expect(gone.name).toBe('Error')
+  })
+})
+
+it('C5 S1 never passes a non-UUID from a restored Codex session to run', async () => {
+  const session = 'invalid session'
+  const run = vi.fn<Run>().mockResolvedValue(codex)
+  const ask = createCodex(persona, run, { session })
+  // Either rejecting early or starting a fresh thread keeps invalid IDs out of argv.
+  await Promise.allSettled([ask(prompt, signal)])
+  for (const [, args] of run.mock.calls) expect(args).not.toContain(session)
+})
+
+it('G5 removes only CLAUDECODE from a copy', () => {
+  const keep = { CLAUDE_BOT_TOKEN:'fake1', CODEX_BOT_TOKEN:'fake2', PATH:'fake-path', OTHER_TOKEN:'fake3', EMPTY:'' }
+  const env = { ...keep, CLAUDECODE:'1' }
   const before = { ...env }
   const copy = childEnv(env)
   expect(copy).not.toBe(env)
-  expect(copy).toStrictEqual({ PATH:'fake-path', OTHER_TOKEN:'fake3', EMPTY:'' })
   expect(env).toEqual(before)
+  expect(copy).toStrictEqual(keep)
 })
