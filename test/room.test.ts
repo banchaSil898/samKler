@@ -1,5 +1,5 @@
 import { expect, expectTypeOf, it, vi } from 'vitest'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Agent, Incoming, Line, RoomOptions } from '../src/room.ts'
@@ -13,7 +13,7 @@ expectTypeOf<RoomOptions>().not.toHaveProperty('ownerId')
 expectTypeOf<RoomOptions>().not.toHaveProperty('chatId')
 expectTypeOf<Agent>().not.toHaveProperty('botId')
 
-function setup(maxReplies = 4, persistence: Pick<RoomOptions, 'history' | 'seen' | 'save'> = {}) {
+function setup(maxReplies = 4, persistence: Pick<RoomOptions, 'history' | 'seen' | 'save'> = {}, everyone = ['All', 'ทุกคน']) {
   const order: string[] = []
   const sent: string[] = []
   function agent(name: string, ...aliases: string[]) {
@@ -33,10 +33,24 @@ function setup(maxReplies = 4, persistence: Pick<RoomOptions, 'history' | 'seen'
     },
   }))
   const usage = vi.fn(async () => 'report')
-  const room = createRoom({ everyone: ['All', 'ทุกคน'], agents, maxReplies, usage, ...persistence })
+  const room = createRoom({ everyone, agents, maxReplies, usage, ...persistence })
   const receive = (text: string) => room.receive({ text })
   return { receive, order, sent, t, s, usage }
 }
+
+it.each([
+  ['T4-01', 'เฮ้พวก', ['Tony', 'Steve']],
+  ['T4-02', '  @เฮ้พวก คิดว่าไง', ['Tony', 'Steve']],
+  ['T4-03', 'เฮ้พวกมึง', ['Tony', 'Steve']],
+  ['T4-04', 'ลองพูด เฮ้พวก', []],
+  ['T4-05', 'พวกมึง', ['Tony', 'Steve']],
+] as const)('%s Tor says "%s"', async (_, text, expected) => {
+  const { everyone, maxReplies } = JSON.parse(readFileSync('samkler.config.json', 'utf8'))
+  const { receive, order, s } = setup(maxReplies, {}, everyone)
+  s.ask.mockResolvedValue('Tony ตอบต่อ') // A third reply must be capped.
+  await receive(text)
+  expect(order).toEqual(expected)
+})
 
 // Allow all pending promise continuations to run without sleeping.
 async function settled<T>(work: Promise<T>) {
