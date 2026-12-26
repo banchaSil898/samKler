@@ -12,6 +12,12 @@ Tor ตัดสิน requirement ที่ยังคลุมเครือ
 4. VERIFY — Claude ส่ง [QA:VERIFY] พร้อมเกณฑ์เดิม test ID, diff หรือรายการไฟล์ที่เปลี่ยน ผลรัน และรอบปัจจุบันให้ Codex ตรวจ regression และสิทธิ์การเข้าถึง เติม test ที่ขาดและรันซ้ำ Claude ตรวจความปลอดภัยและรันยืนยันอีกครั้งก่อนสรุปให้ Tor
 5. ถ้า FAIL ให้ผู้รับผิดชอบแก้ตามสาเหตุ รอบแรกหลัง implement คือ 0 แก้และตรวจซ้ำได้รวมอีก 3 รอบทั้ง test และ production หยุดเมื่อไม่มีความคืบหน้า หาก requirement หรือ environment ขวางให้รายงาน BLOCKED ถ้าเรียก QA ไม่ได้หรือผลใช้ไม่ได้ให้รายงาน QA_BLOCKED ห้ามข้าม QA หรือวนเรียกเองหลังผ่าน
 
+## การเก็บ session ระหว่างพัฒนา
+
+- งาน [QA:RED], [QA:VERIFY] และการทดลอง CLI ที่ไม่ต้อง resume ให้ใช้ `codex exec --ephemeral` หรือ `claude -p --no-session-persistence` ตาม CLI ที่เรียก เก็บผล QA ตามข้อกำหนดด้านล่าง
+- เมื่อ Tor อนุญาตให้ทดสอบ resume ด้วย CLI จริง ให้ใช้โฟลเดอร์ทดสอบแยก เก็บเฉพาะ session ที่จำเป็น และใช้ ID เดิมตลอดเคส หลังทดสอบให้รายงาน ID ที่สร้างไว้ให้ Tor พิจารณา archive ห้ามลบประวัติเอง
+- คงการบันทึก session ของแชตที่ Tor ใช้งานจริง รวมถึง Tony และ Steve ใน SamKler
+
 ## ขอบเขตและหลักฐาน
 
 - Codex ในงาน QA แก้เฉพาะไฟล์ test, fixture, test helper และเอกสาร test ห้ามแก้ production, config หรือ dependency ห้ามเรียก Claude กลับหรือเริ่มรอบใหม่เอง
