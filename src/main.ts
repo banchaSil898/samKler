@@ -8,7 +8,7 @@ import { createClaude, createCodex, createRun, isUuid, killChildren, type Sessio
 import { createRoom, type Agent, type Line } from './room.ts'
 import { loadSettings, saveSettings, settingsCommand } from './settings.ts'
 import { acquireLock, archiveState, chatDir, loadState, saveState, type State } from './state.ts'
-import { createLineJoiner } from './terminal.ts'
+import { batchRedraws, createLineJoiner } from './terminal.ts'
 import { createUsage } from './usage.ts'
 
 type AgentConfig = { name: string; aliases: string[]; persona: string; color: Parameters<typeof styleText>[0] }
@@ -39,6 +39,7 @@ const run = createRun(folder)
 const usage = createUsage({ claudeName: config.claude.name, codexName: config.codex.name, run, sessionsDir: join(homedir(), '.codex', 'sessions') })
 
 const rl = createInterface({ input: process.stdin, output: process.stdout, prompt: 'Tor> ' })
+if (process.stdout.isTTY) batchRedraws(process.stdin, process.stdout)
 // Print above the prompt and keep whatever Tor is typing.
 function print(text: string) {
   clearLine(process.stdout, 0)
