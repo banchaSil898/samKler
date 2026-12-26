@@ -1,7 +1,11 @@
 import { expect, expectTypeOf, it, vi } from 'vitest'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type { Agent, Incoming, Line, RoomOptions } from '../src/room.ts'
 import { format } from 'node:util'
 import { createRoom } from '../src/room.ts'
+import { loadState, saveState } from '../src/state.ts'
 import { setImmediate } from 'node:timers/promises'
 
 expectTypeOf<Incoming>().toEqualTypeOf<{ text: string }>()
@@ -40,6 +44,13 @@ async function settled<T>(work: Promise<T>) {
 }
 
 const tor = (text: string): Line => ({ name: 'Tor', text })
+const failed = 'เรียกไม่สำเร็จ อาจแก้ไฟล์ไปบางส่วนแล้ว ตรวจก่อนสั่งซ้ำ'
+const stopped = tor('/stop ยกเลิกคำสั่งก่อนหน้า ไม่ต้องทำต่อ')
+const failure = (name: string): Line => ({
+  name: 'SamKler', text: `เรียก ${name} ไม่สำเร็จ งานอาจค้างครึ่งทาง อย่าทำต่อถ้า Tor ไม่ได้สั่งซ้ำ`,
+})
+const tonyFailure = 'SamKler: ' + failure('Tony').text
+const interrupted = { name: 'SamKler', text: 'คำสั่งก่อนหน้าถูกหยุดกลางคัน อย่าทำต่อถ้า Tor ไม่ได้สั่งซ้ำ' }
 
 function recording(history?: Line[], seen?: RoomOptions['seen']) {
   const saved: Line[][] = []
@@ -80,18 +91,19 @@ it('P2b never saves commands', async () => {
   expect(save).not.toHaveBeenCalled()
 })
 
-it('P2c S4 saves only Tor and the successful ask when delivery fails', async () => {
+it('T3-B5a P2c S4 saves Tor, the failed call warning and the successful ask when delivery fails', async () => {
   const { receive, t, s, sent, saved, offsets } = recording()
   t.ask.mockRejectedValueOnce(Error('offline'))
   const answer = 'x'.repeat(4097)
   s.ask.mockResolvedValue(answer)
   s.send.mockRejectedValueOnce(Error('offline'))
   await receive('All')
-  expect(sent).toEqual(['Tony: เรียกไม่สำเร็จ ลองใหม่อีกทีนะ'])
+  expect.soft(sent).toEqual(['Tony: ' + failed])
   expect(s.send).toHaveBeenCalledOnce()
   expect(s.send.mock.calls[0][0]).toBe(answer)
-  expect(saved).toEqual([[tor('All')], [tor('All')]])
-  expect(offsets).toEqual([{}, { Steve: 1 }])
+  const warned = [tor('All'), failure('Tony')]
+  expect(saved).toEqual([[tor('All')], warned, warned])
+  expect(offsets).toEqual([{}, {}, { Steve: 2 }])
 })
 
 it('P2d saves Tor before ask and excludes queued work cleared by /stop', async () => {
@@ -109,7 +121,7 @@ it('P2d saves Tor before ask and excludes queued work cleared by /stop', async (
   slow.resolve('late')
   await setImmediate()
   expect(atAsk).toBe(1)
-  expect(saved).toEqual([[tor('Tony wait')]])
+  expect(saved).toEqual([[tor('Tony wait')], [tor('Tony wait'), stopped]])
 })
 
 it('P2e S4 survives save failures on both speakers and ask without losing or logging chat', async () => {
@@ -144,7 +156,7 @@ it('P3a replays the latest 50 on first ask and slides the window on retry', asyn
   const lines = notes.map(text => 'Tor: ' + text)
   expect(t.ask.mock.calls.map(c => c[0])).toEqual([
     [...lines.slice(1), 'Tor: Tony A'].join('\n'),
-    [...lines.slice(2), 'Tor: Tony A', 'Tor: Tony B'].join('\n'),
+    [...lines.slice(3), 'Tor: Tony A', tonyFailure, 'Tor: Tony B'].join('\n'),
   ])
 })
 
@@ -166,7 +178,7 @@ it('P3c includes self at exactly 50 lines and again after a failed ask', async (
   await receive('Tony A')
   await receive('Tony B')
   const lines = [...notes.map(n => 'Tor: ' + n.text), 'Tony: old answer', 'Tor: Tony A']
-  expect(t.ask.mock.calls.map(c => c[0])).toEqual([lines.join('\n'), [...lines.slice(1), 'Tor: Tony B'].join('\n')])
+  expect(t.ask.mock.calls.map(c => c[0])).toEqual([lines.join('\n'), [...lines.slice(2), tonyFailure, 'Tor: Tony B'].join('\n')])
 })
 
 it('P4 restarts with both agents replaying their own lines once, then applying R7', async () => {
@@ -186,6 +198,249 @@ it('P4 restarts with both agents replaying their own lines once, then applying R
 
 const gone = Object.assign(Error('PRIVATE_SESSION'), { name: 'SessionGone' })
 
+it('T3-B6a1 saves one stop immediately and warns both resumed agents before the next command', async () => {
+  const { receive, t, s, saved, sent } = recording([tor('before')], { Tony: 1, Steve: 1 })
+  const slow = Promise.withResolvers<string>()
+  s.ask.mockReturnValueOnce(slow.promise)
+  const active = receive('Steve edit')
+  await setImmediate()
+  expect(s.ask).toHaveBeenCalledOnce()
+  const queued = receive('Tony queued')
+  const stop = receive('/stop')
+  const immediate = saved.at(-1)
+  await settled(Promise.all([active, queued, stop]))
+  slow.resolve('late')
+  await setImmediate()
+  expect.soft(immediate).toEqual([tor('before'), tor('Steve edit'), stopped])
+  expect(sent).toEqual(['Tony: หยุดแล้ว'])
+  await receive('All next')
+  const next = `Tor: Steve edit\nTor: ${stopped.text}\nTor: All next`
+  expect.soft(t.ask.mock.calls.map(([prompt]) => prompt)).toEqual([next])
+  expect(s.ask.mock.calls.map(([prompt]) => prompt)).toEqual(['Tor: Steve edit', next + '\nTony: ok'])
+})
+
+it('T3-B6a2 saves a stop even if the only job is still queued', async () => {
+  const { receive, saved, order, sent } = recording()
+  const queued = receive('Tony queued')
+  const stop = receive('/stop')
+  const immediate = saved.at(-1)
+  await settled(Promise.all([queued, stop]))
+  expect(order).toEqual([])
+  expect(sent).toEqual(['Tony: หยุดแล้ว'])
+  expect(immediate).toEqual([stopped])
+  expect(saved).toEqual([[stopped]])
+})
+
+it('T3-B6a3 idle stop after a completed job leaves no line in the next prompt', async () => {
+  const { receive, s, sent } = setup()
+  await receive('Tony done')
+  await receive('/stop')
+  expect(sent).toEqual(['Tony: ok', 'Tony: หยุดแล้ว'])
+  await receive('Steve next')
+  expect(s.ask.mock.calls[0][0]).toBe('Tor: Tony done\nTony: ok\nTor: Steve next')
+})
+
+it('T3-B6a5 a second stop after acknowledgement with no new work adds no line', async () => {
+  const { receive, t, sent, saved } = recording()
+  const work = Promise.withResolvers<string>()
+  t.ask.mockImplementationOnce((_, signal) => {
+    signal.addEventListener('abort', () => work.reject(signal.reason), { once: true })
+    return work.promise
+  })
+  const active = receive('Tony edit')
+  await setImmediate()
+  await receive('/stop')
+  expect(sent).toEqual(['Tony: หยุดแล้ว'])
+  expect(t.ask.mock.calls[0][1].aborted).toBe(true)
+  await receive('/stop')
+  await settled(active)
+  expect(sent).toEqual(['Tony: หยุดแล้ว', 'Tony: หยุดแล้ว'])
+  expect.soft(saved.at(-1)).toEqual([tor('Tony edit'), stopped])
+  await receive('Tony next')
+  expect(t.ask.mock.calls[1][0]).toBe(`Tor: Tony edit\nTor: ${stopped.text}\nTor: Tony next`)
+})
+
+it('T3-B6a6 stop before the room processes a resolved answer keeps the old command in both prompts', async () => {
+  const { receive, t, s, sent, saved } = recording()
+  const work = Promise.withResolvers<string>()
+  t.ask.mockReturnValueOnce(work.promise)
+  const active = receive('Tony edit')
+  await setImmediate()
+  expect(t.ask).toHaveBeenCalledOnce()
+  work.resolve('undelivered')
+  await settled(Promise.all([active, receive('/stop')]))
+  expect(sent).toEqual(['Tony: หยุดแล้ว'])
+  expect(saved.at(-1)).toEqual([tor('Tony edit'), stopped])
+  await receive('All next')
+  const next = `Tor: Tony edit\nTor: ${stopped.text}\nTor: All next`
+  expect(s.ask.mock.calls[0][0]).toBe(next + '\nTony: ok')
+  expect(t.ask.mock.calls[1][0]).toBe(next)
+})
+
+it('T3-B6a7 R10 stop during delivery warns the successful caller and replays the command to the other agent', async () => {
+  const { receive, t, s, sent, saved, offsets } = recording()
+  const delivery = Promise.withResolvers<void>()
+  t.send.mockReturnValueOnce(delivery.promise)
+  const active = receive('Tony edit')
+  await setImmediate()
+  expect(t.ask.mock.calls.map(([prompt]) => prompt)).toEqual(['Tor: Tony edit'])
+  expect(t.ask).toHaveResolvedWith('ok')
+  expect(t.send).toHaveBeenCalledWith('ok')
+  await settled(Promise.all([active, receive('/stop')]))
+  delivery.resolve()
+  expect(sent).toEqual(['Tony: หยุดแล้ว'])
+  expect(saved.at(-1)).toEqual([tor('Tony edit'), stopped])
+  expect(offsets.at(-1)).toEqual({ Tony: 1 })
+  await receive('All next')
+  const next = `Tor: ${stopped.text}\nTor: All next`
+  expect(t.ask.mock.calls[1][0]).toBe(next)
+  expect(s.ask.mock.calls[0][0]).toBe(`Tor: Tony edit\n${next}\nTony: ok`)
+})
+
+it('T3-B6a8 R10 stop racing SessionGone releases the queue and replays only on the next job', async () => {
+  const { receive, t, s, saved, offsets } = recording([tor('before')], { Tony: 1 })
+  const work = Promise.withResolvers<string>()
+  const retry = Promise.withResolvers<string>()
+  t.ask.mockReturnValueOnce(work.promise).mockReturnValueOnce(retry.promise)
+  const active = receive('Tony edit')
+  await setImmediate()
+  expect(t.ask).toHaveBeenCalledOnce()
+  work.reject(gone)
+  await receive('/stop')
+  expect(saved.at(-1)).toEqual([tor('before'), tor('Tony edit'), stopped])
+  try {
+    expect.soft(t.ask).toHaveBeenCalledOnce()
+    await settled(Promise.all([active, receive('Steve next')]))
+    expect(s.ask.mock.calls[0][0]).toBe(`Tor: before\nTor: Tony edit\nTor: ${stopped.text}\nTor: Steve next`)
+  } finally {
+    retry.resolve('late')
+  }
+  expect(offsets.at(-1)).toEqual({ Steve: 4 })
+  await settled(receive('Tony next'))
+  expect(t.ask.mock.calls.map(([prompt]) => prompt)).toEqual([
+    'Tor: Tony edit',
+    `Tor: before\nTor: Tony edit\nTor: ${stopped.text}\nTor: Steve next\nSteve: ok\nTor: Tony next`,
+  ])
+  expect(offsets.at(-1)).toEqual({ Steve: 4, Tony: 6 })
+})
+
+it('T3-B6a9 stopping the second agent in a broadcast preserves command order for both agents', async () => {
+  const { receive, t, s, saved, offsets } = recording()
+  const work = Promise.withResolvers<string>()
+  s.ask.mockReturnValueOnce(work.promise)
+  const active = receive('All edit')
+  await setImmediate()
+  expect(t.ask.mock.calls.map(([prompt]) => prompt)).toEqual(['Tor: All edit'])
+  expect(t.ask).toHaveResolvedWith('ok')
+  expect(s.ask).toHaveBeenCalledOnce()
+  await settled(Promise.all([active, receive('/stop')]))
+  expect(s.ask.mock.calls[0][1].aborted).toBe(true)
+  work.resolve('late')
+  expect(saved.at(-1)).toEqual([tor('All edit'), { name: 'Tony', text: 'ok' }, stopped])
+  expect(offsets.at(-1)).toEqual({ Tony: 1 })
+  await receive('All next')
+  const next = `Tor: ${stopped.text}\nTor: All next`
+  expect(t.ask.mock.calls[1][0]).toBe(next)
+  const old = 'Tor: All edit\nTony: ok'
+  expect(s.ask.mock.calls.map(([prompt]) => prompt)).toEqual([old, `${old}\n${next}\nTony: ok`])
+})
+
+it('T3-B6b1 saves the failed agent name separately from B5 and warns both agents', async () => {
+  const { receive, t, s, saved, sent } = recording([tor('before')], { Steve: 1 })
+  s.ask.mockRejectedValueOnce(Error('PRIVATE_ERROR'))
+  await receive('Steve edit')
+  expect(sent).toEqual(['Steve: ' + failed])
+  expect.soft(saved.at(-1)).toEqual([tor('before'), tor('Steve edit'), failure('Steve')])
+  await receive('All next')
+  const next = `Tor: Steve edit\nSamKler: ${failure('Steve').text}\nTor: All next`
+  expect.soft(t.ask.mock.calls[0][0]).toBe('Tor: before\n' + next)
+  expect(s.ask.mock.calls[1][0]).toBe(next + '\nTony: ok')
+})
+
+it('T3-B6b2 a successful SessionGone retry leaves no warning in any save or prompt', async () => {
+  const { receive, t, s, saved, sent } = recording([tor('before')], { Tony: 1 })
+  t.ask.mockRejectedValueOnce(gone)
+  await receive('Tony edit')
+  expect(t.ask.mock.calls.map(([prompt]) => prompt)).toEqual(['Tor: Tony edit', 'Tor: before\nTor: Tony edit'])
+  expect(sent).toEqual(['Tony: ok'])
+  expect(saved.flat().some(line => line.name === 'SamKler')).toBe(false)
+  await receive('Steve next')
+  expect(s.ask.mock.calls[0][0]).toBe('Tor: before\nTor: Tony edit\nTony: ok\nTor: Steve next')
+})
+
+it.each(['Tony edit', '  @sTeVe!', 'โทนี่แก้ให้ที', 'ทุกคน ช่วยดู'])(
+  'T3-B6c1 restores unfinished %j before new input and keeps seen within each saved history', async text => {
+    const history = [tor('before'), tor(text)]
+    const { receive, t, s, saved, offsets } = recording(history, { Tony: 1, Steve: 2 })
+    await receive('All next')
+    expect(history).toEqual([tor('before'), tor(text)])
+    saved.forEach((lines, i) => {
+      for (const n of Object.values(offsets[i])) expect(n).toBeLessThanOrEqual(lines.length)
+    })
+    const next = `SamKler: ${interrupted.text}\nTor: All next`
+    expect.soft(t.ask.mock.calls[0][0]).toBe(`Tor: ${text}\n${next}`)
+    expect.soft(s.ask.mock.calls[0][0]).toBe(next + '\nTony: ok')
+    expect(saved.at(-1)).toEqual([...history, interrupted, tor('All next'),
+      { name: 'Tony', text: 'ok' }, { name: 'Steve', text: 'ok' }])
+    expect(offsets.at(-1)).toEqual({ Tony: 4, Steve: 5 })
+  })
+
+it.each([
+  { kind: 'empty', history: [] },
+  { kind: 'unaddressed', history: [tor('Tony edit'), tor('Tonya mentioned Steve')] },
+  { kind: 'stop', history: [tor('Steve edit'), stopped] },
+  { kind: 'AI', history: [tor('Tony edit'), { name: 'Tony', text: 'Steve check' }] },
+  { kind: 'failure', history: [tor('Steve edit'), failure('Steve')] },
+  { kind: 'already interrupted', history: [tor('Tony edit'), interrupted] },
+])('T3-B6c2 skips interruption on restore for $kind', async ({ history }) => {
+  const { receive, saved, t } = recording(structuredClone(history))
+  await receive('Tony next')
+  const expected = [...history, tor('Tony next')]
+  expect(t.ask.mock.calls[0][0]).toBe(expected.map(line => `${line.name}: ${line.text}`).join('\n'))
+  expect(saved.at(-1)).toEqual([...expected, { name: 'Tony', text: 'ok' }])
+})
+
+it('T3-B6c3 restores a first command without a session before even an unaddressed note', async () => {
+  const { receive, saved, order, t } = recording([tor('Tony edit')])
+  await receive('note')
+  expect(order).toEqual([])
+  expect.soft(saved.at(-1)).toEqual([tor('Tony edit'), interrupted, tor('note')])
+  await receive('Tony next')
+  expect(t.ask.mock.calls[0][0]).toBe(`Tor: Tony edit\nSamKler: ${interrupted.text}\nTor: note\nTor: Tony next`)
+})
+
+it('T3-B6 S6 P3 reloads each saved state and replays all three notices once after SessionGone', async ({ onTestFinished }) => {
+  const dir = mkdtempSync(join(tmpdir(), 'samkler-b6-'))
+  onTestFinished(() => rmSync(dir, { recursive: true, force: true }))
+  const file = join(dir, 'state.json')
+  const notes = Array.from({ length: 50 }, (_, i) => tor(String(i)))
+  const chat = recording([...notes, tor('Tony unfinished')], { Tony: 50, Steve: 50 })
+  chat.s.ask.mockRejectedValueOnce(Error('offline'))
+  await chat.receive('Steve edit')
+  const slow = Promise.withResolvers<string>()
+  chat.t.ask.mockReturnValueOnce(slow.promise)
+  const active = chat.receive('Tony edit')
+  await setImmediate()
+  await settled(Promise.all([active, chat.receive('/stop')]))
+  slow.resolve('late')
+  const sessions = { Tony: '12345678-1234-4abc-8123-123456789abc', Steve: 'aaaaaaaa-1234-4abc-8123-123456789abc' }
+  for (const [i, history] of chat.saved.entries()) {
+    const snapshot = { history, seen: chat.offsets[i], sessions }
+    saveState(file, snapshot)
+    expect(loadState(file)).toEqual(snapshot)
+  }
+  const { history, seen } = loadState(file)
+  expect(seen).toEqual({ Tony: 50, Steve: 50 })
+  const restored = recording(history, seen)
+  restored.t.ask.mockRejectedValueOnce(gone)
+  await restored.receive('All next')
+  const tail = [tor('Tony unfinished'), interrupted, tor('Steve edit'), failure('Steve'), tor('Tony edit'), stopped, tor('All next')]
+  const prompt = (lines: Line[]) => lines.map(line => `${line.name}: ${line.text}`).join('\n')
+  expect(restored.t.ask.mock.calls.map(([text]) => text)).toEqual([prompt(tail), prompt([...notes.slice(7), ...tail])])
+  expect(restored.s.ask.mock.calls[0][0]).toBe(prompt(tail) + '\nTony: ok')
+  expect(restored.offsets.at(-1)).toEqual({ Tony: 57, Steve: 58 })
+})
+
 it('S3 retries a caught-up agent once with P3 replay without spending another reply', async () => {
   const notes = Array.from({ length: 50 }, (_, i) => tor(String(i)))
   const { receive, t, order, sent } = setup(2, { history: notes })
@@ -201,7 +456,7 @@ it('S3 retries a caught-up agent once with P3 replay without spending another re
   expect(t.ask.mock.calls[3][0]).toBe('Steve: ok\nTor: Tony next')
 })
 
-it('S3 R11 failed retry drops only that agent from seen until a successful replay', async ({ onTestFinished }) => {
+it('T3-B5b S3 R11 failed retry drops only that agent from seen until a successful replay', async ({ onTestFinished }) => {
   const log = vi.spyOn(console, 'error').mockImplementation(() => {})
   onTestFinished(() => { log.mockRestore() })
   const { receive, t, sent, offsets } = recording()
@@ -210,22 +465,22 @@ it('S3 R11 failed retry drops only that agent from seen until a successful repla
   await receive('Tony lost')
   expect(t.ask).toHaveBeenCalledTimes(3)
   expect(JSON.stringify(log.mock.calls)).not.toContain('PRIVATE_SESSION')
-  expect(sent).toEqual(['Tony: ok', 'Steve: ok', 'Tony: เรียกไม่สำเร็จ ลองใหม่อีกทีนะ'])
+  expect.soft(sent).toEqual(['Tony: ok', 'Steve: ok', 'Tony: ' + failed])
   await receive('note')
   expect(offsets.at(-1)).toEqual({ Steve: 2 })
   await receive('Tony retry')
-  expect(t.ask.mock.calls[3][0]).toBe('Tor: All\nTony: ok\nSteve: ok\nTor: Tony lost\nTor: note\nTor: Tony retry')
-  expect(offsets.at(-1)).toEqual({ Tony: 6, Steve: 2 })
+  expect(t.ask.mock.calls[3][0]).toBe(`Tor: All\nTony: ok\nSteve: ok\nTor: Tony lost\n${tonyFailure}\nTor: note\nTor: Tony retry`)
+  expect(offsets.at(-1)).toEqual({ Tony: 7, Steve: 2 })
 })
 
-it('S3 R11 never retries a fresh agent or a different error on a caught-up agent', async () => {
+it('T3-B5c S3 R11 never retries a fresh agent or a different error on a caught-up agent', async () => {
   const { receive, t, s, order, sent } = setup()
   await receive('Steve')
   t.ask.mockRejectedValueOnce(gone)
   s.ask.mockRejectedValueOnce(Error('SessionGone'))
   await receive('All')
   expect(order).toEqual(['Steve', 'Tony', 'Steve'])
-  expect(sent.slice(1)).toEqual(['Tony: เรียกไม่สำเร็จ ลองใหม่อีกทีนะ', 'Steve: เรียกไม่สำเร็จ ลองใหม่อีกทีนะ'])
+  expect(sent.slice(1)).toEqual(['Tony: ' + failed, 'Steve: ' + failed])
 })
 
 it('S4 resumes only named agents at their R7 offset without mutating inputs', async () => {
@@ -449,7 +704,7 @@ it('R9 serializes work and resolves each receive after its send', async () => {
   expect(done).toEqual([1,2,3])
 })
 
-it.each(['/stop', '/StOp now'])('G4 R10 interrupts with %s despite ignored signal', async command => {
+it.each(['/stop', '/StOp now'])('T3-B5e G4 R10 interrupts with %s despite ignored signal', async command => {
   const { receive, order, sent, t, s } = setup()
   const slow = Promise.withResolvers<string>()
   s.ask.mockReturnValueOnce(slow.promise)
@@ -462,7 +717,7 @@ it.each(['/stop', '/StOp now'])('G4 R10 interrupts with %s despite ignored signa
   expect(signal.aborted).toBe(true)
   expect(sent).toEqual(['Tony: หยุดแล้ว'])
   await settled(receive('Tony fresh'))
-  expect(t.ask.mock.calls[0][0]).not.toMatch(/\/stop|queued|หยุดแล้ว/i)
+  expect(t.ask.mock.calls[0][0]).toBe(`Tor: Steve wait\nTor: ${stopped.text}\nTor: Tony fresh`)
   expect(t.ask.mock.calls[0][1].aborted).toBe(false)
   slow.resolve('Tony late')
   await setImmediate()
@@ -484,15 +739,15 @@ it('R11 keeps private CLI error text out of logs', async () => {
   }
 })
 
-it('R7 R11 retries unseen messages and keeps failures private', async () => {
+it.each([Error('private'), new DOMException('private', 'TimeoutError')])('T3-B5d R7 R11 retries unseen messages and keeps $name private', async error => {
   const { receive, sent, t, s } = setup()
   await receive('note')
-  t.ask.mockRejectedValueOnce(Error('private'))
+  t.ask.mockRejectedValueOnce(error)
   await receive('All')
-  expect(sent).toEqual(['Tony: เรียกไม่สำเร็จ ลองใหม่อีกทีนะ','Steve: ok'])
-  expect(s.ask.mock.calls[0][0]).toBe('Tor: note\nTor: All')
+  expect.soft(sent).toEqual(['Tony: ' + failed, 'Steve: ok'])
+  expect(s.ask.mock.calls[0][0]).toBe(`Tor: note\nTor: All\n${tonyFailure}`)
   await receive('Tony retry')
-  expect(t.ask.mock.calls[1][0]).toBe('Tor: note\nTor: All\nSteve: ok\nTor: Tony retry')
+  expect(t.ask.mock.calls[1][0]).toBe(`Tor: note\nTor: All\n${tonyFailure}\nSteve: ok\nTor: Tony retry`)
 })
 
 it('G6 R11 failed send releases queue and logs without mentioning Telegram', async ({ onTestFinished }) => {

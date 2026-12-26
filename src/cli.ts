@@ -4,8 +4,8 @@ export type Run = (command: string, args: string[], input: string, signal: Abort
 export type Ask = (prompt: string, signal: AbortSignal) => Promise<string>
 
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
-// Reading code takes many tool calls. /stop ends a call early.
-const TIMEOUT_MS = 600_000
+// Real coding work takes a long time. /stop ends a call early.
+const TIMEOUT_MS = 3_600_000
 export const isUuid = (id: unknown) => typeof id === 'string' && UUID.test(id)
 
 export type SessionStore = { session?: string }
@@ -26,8 +26,10 @@ export function createClaude(persona: string, run: Run, store: SessionStore = {}
     const args = [
       '-p', '--output-format', 'json', '--strict-mcp-config',
       '--setting-sources', '', '--system-prompt', persona,
-      // Read-only, confined to the chat's folder, secrets in .env files denied.
-      '--restricted', '--tools', 'Read,Glob,Grep', '--permission-prompts', 'none',
+      // Nobody can answer a permission prompt here, so auto mode decides what is too risky to run.
+      // --restricted keeps the folder's settings files from loading. .env is denied to Read only, not to Bash.
+      '--restricted', '--tools', 'Read,Glob,Grep,Edit,Write,Bash,WebSearch,WebFetch',
+      '--permission-mode', 'auto', '--permission-prompts', 'none',
       '--disallowedTools', 'Read(**/.env*)',
       // A resumed session would otherwise keep the persona it was started with.
       '--system-prompt-snapshot', 'off',
@@ -51,11 +53,10 @@ export function createCodex(persona: string, run: Run, store: SessionStore = {})
     // Restored from disk and passed through a shell on Windows, so only a UUID may reach the command line.
     const session = isUuid(store.session) ? store.session : undefined
     const args = [
-      // shortcut: read-only stops writes but not reads, so Codex can open any file on this machine.
-      'exec', '--json', '-s', 'read-only', '--skip-git-repo-check', '--ignore-user-config',
-      '--ignore-rules', '--web-search', 'disabled',
-      '--disable', 'apps', '--disable', 'plugins',
-      '--disable', 'view_image', '--disable', 'image_generation',
+      // shortcut: the sandbox limits writes to the folder, not reads, so Codex can open any file on this machine.
+      'exec', '--json', '-s', 'workspace-write', '--skip-git-repo-check', '--ignore-user-config',
+      '--ignore-rules', '--web-search', 'live',
+      '--disable', 'apps', '--disable', 'plugins', '--disable', 'image_generation',
       '-c', 'approval_policy=never', '-c', 'agents.enabled=false',
       // With the user config ignored, Windows has no sandbox set and refuses every command.
       '-c', 'windows.sandbox=elevated',
@@ -96,8 +97,11 @@ export function childEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 }
 
 const children = new Set<ChildProcess>()
+// Killed but not closed yet. They may still be writing files.
+const killed = new Set<ChildProcess>()
 
 function killTree(child: ChildProcess) {
+  killed.add(child)
   // Killing only the shell would leave the real CLI running.
   if (process.platform === 'win32' && child.pid) spawnSync('taskkill', ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true, env: childEnv(process.env) })
   else child.kill()
@@ -109,7 +113,7 @@ export function killChildren() {
 }
 
 export function createRun(cwd: string): Run {
-  return (command, args, input, signal) => new Promise((resolve, reject) => {
+  const start: Run = (command, args, input, signal) => new Promise((resolve, reject) => {
     signal.throwIfAborted()
     signal = AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)])
     const options = { cwd, env: childEnv(process.env), windowsHide: true }
@@ -126,6 +130,7 @@ export function createRun(cwd: string): Run {
     child.stdin.on('error', () => {})
     child.stdin.end(input)
     const kill = () => {
+      killed.add(child)
       // Killing only the shell would leave the real CLI running.
       if (windows && child.pid) spawn('taskkill', ['/pid', String(child.pid), '/t', '/f'], options).on('error', () => {})
       else child.kill()
@@ -137,10 +142,22 @@ export function createRun(cwd: string): Run {
       // Windows reuses pids, so a late abort could kill an unrelated process.
       signal.removeEventListener('abort', kill)
       children.delete(child)
+      killed.delete(child)
       if (code === 0) resolve(stdout)
       // stderr stays on the error for SessionGone detection. Logs print only the name.
       else reject(Object.assign(new Error(`${command} exit ${code}`), { stderr }))
     })
   })
+  const run: Run = (command, args, input, signal) => {
+    if (!killed.size) return start(command, args, input, signal)
+    // Wait, so the next CLI never edits files alongside a stopped one.
+    return new Promise<void>((done, reject) => {
+      signal.throwIfAborted()
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+      const closing = [...killed].map(child => new Promise(closed => child.once('close', closed)))
+      void Promise.all(closing).then(() => done())
+    }).then(() => run(command, args, input, signal))
+  }
+  return run
 }
 

@@ -1,5 +1,6 @@
 ﻿import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
+import { setImmediate } from 'node:timers/promises'
 import { afterEach, expect, it, vi } from 'vitest'
 import { createRun, createClaude, createCodex, killChildren } from '../src/cli.ts'
 
@@ -85,7 +86,7 @@ it('T2-A4 C3 G5 R10 keeps prompt on stdin and CLAUDECODE out of every child on s
   }
 })
 
-it.each(['claude', 'codex'])('T2-A5a times out a pending %s call at 600000 ms', async command => {
+it.each(['claude', 'codex'])('T3-B3a times out a pending %s call at 3600000 ms', async command => {
   const { child, stop, timer, run } = setup()
   const work = run(command, [], 'input', stop.signal)
   timer.abort(new DOMException('Timed out', 'TimeoutError'))
@@ -93,7 +94,254 @@ it.each(['claude', 'codex'])('T2-A5a times out a pending %s call at 600000 ms', 
   await expect(work).rejects.toBe(timer.signal.reason)
   if (process.platform === 'win32') expect(spawn.mock.calls[1]?.[0]).toBe('taskkill')
   else expect(child.kill).toHaveBeenCalledOnce()
-  expect(AbortSignal.timeout).toHaveBeenCalledExactlyOnceWith(600_000)
+  expect(AbortSignal.timeout).toHaveBeenCalledExactlyOnceWith(3_600_000)
+})
+
+function multiRun(platform: string) {
+  const { run, stop, timer } = setup(platform)
+  // Only the first CLI gets the timer controlled by this test.
+  vi.mocked(AbortSignal.timeout).mockReturnValueOnce(timer.signal).mockImplementation(() => new AbortController().signal)
+  const children: ReturnType<typeof fakeChild>[] = []
+  spawn.mockImplementation((command: string) => {
+    if (command === 'taskkill') {
+      const killer = fakeChild(999)
+      queueMicrotask(() => killer.emit('close', 0))
+      return killer
+    }
+    const child = fakeChild(100 + children.length)
+    children.push(child)
+    return child
+  })
+  return { run, stop, timer, children }
+}
+
+// Allow promise continuations to run, but never supply close to make an abort settle.
+async function rejectedBeforeClose(work: Promise<string>, reason: unknown) {
+  await expect(Promise.race([work, setImmediate('still pending')])).rejects.toBe(reason)
+}
+
+it.each([
+  ['win32', 'stop'], ['win32', 'timeout'], ['darwin', 'stop'], ['darwin', 'timeout'],
+])('T3-B4a %s waits for CLI close after %s, even after exit', async (platform, source) => {
+  const { run, stop, timer, children } = multiRun(platform)
+  const work = run('codex', [], 'first', stop.signal)
+  const abort = source === 'stop' ? stop : timer
+  abort.abort(source === 'stop' ? Error('stop') : new DOMException('Timed out', 'TimeoutError'))
+  await rejectedBeforeClose(work, abort.signal.reason)
+  if (platform === 'win32') expect(spawn.mock.calls[1].slice(0, 2)).toEqual(['taskkill', ['/pid', '100', '/t', '/f']])
+  else expect(children[0].kill).toHaveBeenCalledOnce()
+
+  const next = run('claude', [], 'next', new AbortController().signal)
+  children[0].emit('exit', null)
+  await setImmediate()
+  expect.soft(children.length, 'before CLI close').toBe(1)
+  children[0].emit('close', null)
+  await setImmediate()
+  expect(children).toHaveLength(2)
+  expect(children[1].stdin.read().toString()).toBe('next')
+  children[1].stdout.write('answer')
+  children[1].emit('close', 0)
+  await expect(next).resolves.toBe('answer')
+})
+
+it.each([
+  { platform: 'darwin', first: 0, late: false },
+  { platform: 'win32', first: 1, late: false },
+  { platform: 'win32', first: 0, late: true },
+])('T3-B4b $platform waits for both killed CLIs (first close $first, second abort while waiting $late)', async ({ platform, first, late }) => {
+  const { run, stop, children } = multiRun(platform)
+  const second = new AbortController()
+  const a = run('claude', [], 'a', stop.signal)
+  const b = run('codex', [], 'b', second.signal)
+  expect(children).toHaveLength(2)
+  stop.abort()
+  await rejectedBeforeClose(a, stop.signal.reason)
+  if (!late) second.abort()
+  const next = run('claude', [], 'next', new AbortController().signal)
+  if (late) {
+    await setImmediate()
+    second.abort()
+  }
+  await rejectedBeforeClose(b, second.signal.reason)
+  if (platform === 'win32') {
+    expect(spawn.mock.calls.filter(([cmd]) => cmd === 'taskkill').map(([, args]) => args[1])).toEqual(['100', '101'])
+  } else {
+    for (const child of children.slice(0, 2)) expect(child.kill).toHaveBeenCalledOnce()
+  }
+  children[first].emit('close', null)
+  await setImmediate()
+  expect.soft(children.length, 'one killed CLI still open').toBe(2)
+  children[1 - first].emit('close', null)
+  await setImmediate()
+  expect(children).toHaveLength(3)
+  children[2].emit('close', 0)
+  await expect(next).resolves.toBe('')
+})
+
+it.each(['win32', 'darwin'])('T3-B4c %s cancels a waiter before close and never launches it', async platform => {
+  const { run, stop, children } = multiRun(platform)
+  const work = run('claude', [], 'first', stop.signal)
+  stop.abort()
+  await rejectedBeforeClose(work, stop.signal.reason)
+  const cancel = new AbortController()
+  const waiting = run('codex', [], 'cancelled', cancel.signal)
+  await setImmediate()
+  cancel.abort(Error('cancel only the waiter'))
+  await rejectedBeforeClose(waiting, cancel.signal.reason)
+  expect.soft(children.length, 'before close').toBe(1)
+  children[0].emit('close', null)
+  await setImmediate()
+  for (const child of children.slice(1)) child.emit('close', null)
+  expect(children).toHaveLength(1)
+})
+
+it('T3-B4d starts both healthy calls synchronously on the same runner', async () => {
+  const { run, stop, children } = multiRun('win32')
+  const a = run('claude', [], 'a', stop.signal)
+  expect(children).toHaveLength(1)
+  const b = run('codex', [], 'b', stop.signal)
+  expect(children).toHaveLength(2)
+  for (const child of children) child.emit('close', 0)
+  await Promise.all([a, b])
+  expect(spawn).toHaveBeenCalledTimes(2)
+  expect(spawnSync).not.toHaveBeenCalled()
+})
+
+it.each(['win32', 'darwin'])('T3-B4e %s rejects immediately while the killed CLI is still open', async platform => {
+  const { run, stop, children } = multiRun(platform)
+  const work = run('claude', [], 'input', stop.signal)
+  stop.abort(Error('stop now'))
+  await rejectedBeforeClose(work, stop.signal.reason)
+  children[0].emit('close', null)
+})
+
+it('T3-B4f spawns synchronously immediately after the last killed child closes', async () => {
+  const { run, stop, children } = multiRun('darwin')
+  const first = run('claude', [], 'first', stop.signal)
+  stop.abort()
+  await rejectedBeforeClose(first, stop.signal.reason)
+  children[0].emit('close', null)
+  const next = run('codex', [], 'next', new AbortController().signal)
+  expect.soft(children.length, 'same stack after close').toBe(2)
+  await setImmediate()
+  children[1].emit('close', 0)
+  await expect(next).resolves.toBe('')
+})
+
+it.each(['win32', 'darwin'])('T3-B4g %s killChildren blocks new calls until all killed children close', async platform => {
+  const { run, stop, children } = multiRun(platform)
+  const killed = Promise.allSettled(['claude', 'codex'].map(cmd => run(cmd, [], 'old', stop.signal)))
+  killChildren()
+  const next = run('claude', [], 'next', new AbortController().signal)
+  await setImmediate()
+  expect.soft(children.length, 'both killed children open').toBe(2)
+  children[1].emit('close', null)
+  await setImmediate()
+  expect.soft(children.length, 'one killed child open').toBe(2)
+  children[0].emit('close', null)
+  await setImmediate()
+  expect(children).toHaveLength(3)
+  children[2].emit('close', 0)
+  await killed
+  await expect(next).resolves.toBe('')
+})
+
+it.each(['win32', 'darwin'])('T3-B4h %s waiters recheck a later killChildren before spawning', async platform => {
+  const { run, stop, children } = multiRun(platform)
+  const first = run('claude', [], 'first', stop.signal)
+  const second = run('codex', [], 'second', new AbortController().signal)
+  const settled = Promise.allSettled([first, second])
+  stop.abort()
+  const waiting = ['a', 'b'].map(input => run('claude', [], input, new AbortController().signal))
+  killChildren()
+  children[0].emit('close', null)
+  await setImmediate()
+  expect.soft(children.length, 'second child killed by killChildren still open').toBe(2)
+  children[1].emit('close', null)
+  await setImmediate()
+  expect(children).toHaveLength(4)
+  for (const child of children.slice(2)) child.emit('close', 0)
+  await settled
+  await expect(Promise.all(waiting)).resolves.toEqual(['', ''])
+})
+
+it.each(['win32', 'darwin'])('T3-B4i %s isolates concurrent waiters across abort, error and close', async platform => {
+  const { run, stop, children } = multiRun(platform)
+  const first = run('claude', [], 'first', stop.signal)
+  stop.abort()
+  await rejectedBeforeClose(first, stop.signal.reason)
+  const cancel = new AbortController()
+  const waiting = ['a', 'b'].map(input => run('codex', [], input, new AbortController().signal))
+  const cancelled = run('claude', [], 'cancelled', cancel.signal)
+  children[0].emit('error', Error('late child error'))
+  await setImmediate()
+  expect(children).toHaveLength(1)
+  cancel.abort(Error('cancel one'))
+  await rejectedBeforeClose(cancelled, cancel.signal.reason)
+  await rejectedBeforeClose(run('claude', [], 'already stopped', cancel.signal), cancel.signal.reason)
+  children[0].emit('close', null)
+  await setImmediate()
+  expect(children).toHaveLength(3)
+  for (const child of children.slice(1)) {
+    child.stdout.write(child.stdin.read())
+    child.emit('close', 0)
+  }
+  await expect(Promise.all(waiting)).resolves.toEqual(['a', 'b'])
+})
+
+it('T3-B4j propagates a deferred spawn failure and allows a retry', async () => {
+  const { run, stop, children } = multiRun('win32')
+  const first = run('claude', [], 'first', stop.signal)
+  stop.abort()
+  await rejectedBeforeClose(first, stop.signal.reason)
+  const failure = Error('spawn failed')
+  spawn.mockImplementationOnce(() => { throw failure })
+  const next = run('claude', [], 'next', new AbortController().signal)
+  children[0].emit('close', null)
+  await expect(Promise.race([next, setImmediate('still pending')])).rejects.toBe(failure)
+  await setImmediate()
+  expect(children).toHaveLength(1)
+  const retry = run('claude', [], 'retry', new AbortController().signal)
+  children[1].emit('close', 0)
+  await expect(retry).resolves.toBe('')
+})
+
+it.each(['win32', 'darwin'])('T3-B4k %s releases repeated cancelled waits on close and starts fresh synchronously', async platform => {
+  const { run, stop, children } = multiRun(platform)
+  const first = run('claude', [], 'first', stop.signal)
+  stop.abort()
+  await rejectedBeforeClose(first, stop.signal.reason)
+  const old = children[0]
+  const listeners = old.listenerCount('close')
+  for (let i = 0; i < 5; i++) {
+    const cancel = new AbortController()
+    const waiting = run('codex', [], 'cancelled', cancel.signal)
+    cancel.abort(Error('stop ' + i))
+    await rejectedBeforeClose(waiting, cancel.signal.reason)
+  }
+  expect.soft(children).toHaveLength(1)
+  old.emit('close', null)
+  expect.soft(old.listenerCount('close')).toBeLessThanOrEqual(listeners)
+  const fresh = run('claude', [], 'fresh', new AbortController().signal)
+  expect.soft(children).toHaveLength(2)
+  await setImmediate()
+  expect(children).toHaveLength(2)
+  children[1].emit('close', 0)
+  await expect(fresh).resolves.toBe('')
+})
+
+it('T3-B4l honours a waiter abort between the last close and deferred spawn', async () => {
+  const { run, stop, children } = multiRun('win32')
+  const first = run('codex', [], 'first', stop.signal)
+  stop.abort()
+  await rejectedBeforeClose(first, stop.signal.reason)
+  const cancel = new AbortController()
+  const next = run('claude', [], 'cancelled', cancel.signal)
+  children[0].emit('close', null)
+  cancel.abort(Error('stop before spawn'))
+  await rejectedBeforeClose(next, cancel.signal.reason)
+  await setImmediate()
+  expect(children).toHaveLength(1)
 })
 
 it.each(['stop', 'timeout'])('R10 no kill after close on %s', async source => {

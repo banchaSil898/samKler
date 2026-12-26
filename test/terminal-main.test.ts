@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events'
+import { setImmediate } from 'node:timers/promises'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { Incoming, RoomOptions } from '../src/room.ts'
 
@@ -75,7 +76,7 @@ function recordRuns() {
   return calls
 }
 
-it('T2b-B4a Tony, Steve and /usage run in the launch folder on first call, resume and /new', async () => {
+it('T3-B1w T2b-B4a Tony, Steve and /usage run in the launch folder on first call, resume and /new', async () => {
   const calls = recordRuns()
   await import('../src/main.ts')
   for (const phase of ['initial', 'resume', '/new']) {
@@ -95,7 +96,8 @@ it('T2b-B4a Tony, Steve and /usage run in the launch folder on first call, resum
     const [tony, steve] = calls
     expect(tony.args[tony.args.indexOf('--system-prompt') + 1]).toBe('Tony role')
     if (phase === 'resume') {
-      expect(tony.args.slice(-2)).toEqual(['--resume', sessionId])
+      expect(tony.args).toContain('--resume')
+      expect(tony.args[tony.args.indexOf('--resume') + 1]).toBe(sessionId)
       expect(steve.args.slice(-3)).toEqual(['resume', sessionId, '-'])
     } else {
       expect(tony.args).not.toContain('--resume')
@@ -104,6 +106,24 @@ it('T2b-B4a Tony, Steve and /usage run in the launch folder on first call, resum
     calls.length = 0
   }
   expect.soft(mkdirSync.mock.calls.map(([path]) => path)).not.toContainEqual(expect.stringMatching(/^tmp\/samkler-workspace/))
+})
+
+it('T3-chat calls both CLIs directly without Git steps and treats /work as plain text', async () => {
+  const calls = recordRuns()
+  const room = await vi.importActual<typeof import('../src/room.ts')>('../src/room.ts')
+  await import('../src/main.ts')
+  const chat = room.createRoom(createRoom.mock.calls[0][0])
+  for (const text of ['All edit hello.ts', '/work Tony edit again']) {
+    receive.mockImplementationOnce(chat.receive)
+    rl.emit('line', text)
+    expect(receive).toHaveBeenLastCalledWith({ text })
+    await receive.mock.results.at(-1)!.value
+  }
+  expect(calls.map(({ command, input }) => [command, input])).toEqual([
+    ['claude', 'Tor: All edit hello.ts'],
+    ['codex', 'Steve role\n\nTor: All edit hello.ts\nTony: ok'],
+  ])
+  expect(saveState.mock.calls.at(-1)![1].history.at(-1)).toEqual({ name: 'Tor', text: '/work Tony edit again' })
 })
 
 it('T2-A4 sets the Windows search guard before creating any runner', async () => {
@@ -154,6 +174,71 @@ it('S4 P3 replays history when the restored session cannot be resumed', async ()
   expect(run.mock.calls[0][2]).toBe('Tor: before\nTor: Tony next')
   expect(saveState.mock.calls[0][1].sessions).toEqual({ Steve: sessionId })
   expect(saveState.mock.calls[0][1].seen).toEqual({ Steve: 1 })
+})
+
+it.each(['SIGINT', '/new'])('T3-B6a4 %s saves cancellation in the busy chat before returning', async event => {
+  const room = await vi.importActual<typeof import('../src/room.ts')>('../src/room.ts')
+  const start = (options: RoomOptions) => ({ receive: vi.fn(room.createRoom(options).receive) })
+  createRoom.mockImplementationOnce(start)
+  if (event === '/new') createRoom.mockImplementationOnce(start)
+  const slow = Promise.withResolvers<string>()
+  const reply = JSON.stringify({ session_id: sessionId, result: 'ok' })
+  const run = vi.fn().mockReturnValueOnce(slow.promise).mockResolvedValue(reply)
+  createRun.mockReturnValue(run)
+  await import('../src/main.ts')
+  rl.emit('line', 'Tony edit')
+  await setImmediate()
+  expect(run).toHaveBeenCalledOnce()
+  saveState.mockClear()
+  if (event === '/new') rl.emit('line', event)
+  else rl.emit(event)
+  const saved = structuredClone(saveState.mock.calls[0]?.[1])
+  slow.resolve(reply)
+  await setImmediate()
+  expect(run.mock.calls[0][3].aborted).toBe(true)
+  expect(exit).not.toHaveBeenCalled()
+  expect.soft(saved?.history).toEqual([
+    { name: 'Tor', text: 'Tony edit' },
+    { name: 'Tor', text: '/stop ยกเลิกคำสั่งก่อนหน้า ไม่ต้องทำต่อ' },
+  ])
+  if (event === '/new') {
+    expect.soft(saveState).toHaveBeenCalledBefore(archiveState)
+    expect(createRoom.mock.calls[1][0].history).toEqual([])
+    rl.emit('line', 'Tony fresh')
+    await setImmediate()
+    expect(run.mock.calls[1][2]).toBe('Tor: Tony fresh')
+  } else {
+    expect(archiveState).not.toHaveBeenCalled()
+  }
+})
+
+it('T3-B6a10 S4 P3 replays when SIGINT follows a missing session before the adapter reports SessionGone', async () => {
+  const room = await vi.importActual<typeof import('../src/room.ts')>('../src/room.ts')
+  createRoom.mockImplementationOnce(options => ({ receive: vi.fn(room.createRoom(options).receive) }))
+  const missing = Promise.withResolvers<string>()
+  const reply = JSON.stringify({ session_id: sessionId, result: 'ok' })
+  const run = vi.fn().mockResolvedValueOnce(reply).mockReturnValueOnce(missing.promise).mockResolvedValue(reply)
+  createRun.mockReturnValue(run)
+  await import('../src/main.ts')
+  rl.emit('line', 'Tony first')
+  await setImmediate()
+  rl.emit('line', 'Tony edit')
+  await setImmediate()
+  const args = run.mock.calls[1][1]
+  expect(args[args.indexOf('--resume') + 1]).toBe(sessionId)
+  expect(run.mock.calls[1][2]).toBe('Tor: Tony edit')
+  missing.reject(Object.assign(Error('missing'), { stderr: 'No conversation found with session ID' }))
+  rl.emit('SIGINT')
+  await setImmediate()
+  expect(run).toHaveBeenCalledTimes(2)
+  rl.emit('line', 'Tony next')
+  await setImmediate()
+  expect(run).toHaveBeenCalledTimes(3)
+  expect(run.mock.calls[2][1]).not.toContain('--resume')
+  expect(run.mock.calls[2][2]).toBe([
+    'Tor: Tony first', 'Tony: ok', 'Tor: Tony edit',
+    'Tor: /stop ยกเลิกคำสั่งก่อนหน้า ไม่ต้องทำต่อ', 'Tor: Tony next',
+  ].join('\n'))
 })
 
 it('M2 S4 S7 filters seen and blocks late saves after /new', async () => {

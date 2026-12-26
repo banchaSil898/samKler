@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { describe, expect, it, vi } from 'vitest'
 import { childEnv, createClaude, createCodex, type Run } from '../src/cli.ts'
 
@@ -19,7 +20,15 @@ function pair(args: string[], key: string, value: string) {
   expect(args.some((a,i) => a === key && args[i+1] === value), JSON.stringify([key,value])).toBe(true)
 }
 
-it('T2b-B3 C1 C2 Claude disables prompt snapshots and stays read-only on first call and resume', async () => {
+it.each(['claude', 'codex'])('T3-persona %s describes all four capabilities and drops the T2 read-only instruction', name => {
+  const config = JSON.parse(readFileSync(new URL('../samkler.config.json', import.meta.url), 'utf8'))
+  expect(config[name].persona).not.toMatch(/แก้ไฟล์ไม่ได้|shell แบบอ่านอย่างเดียว/)
+  for (const capability of ['อ่าน', 'แก้ไฟล์', 'รันคำสั่ง', 'ค้นเว็บ']) {
+    expect(config[name].persona).toContain(capability)
+  }
+})
+
+it('T3-B1 C1 C2 Claude uses exactly the restricted tool set and auto mode on first call and resume', async () => {
   const run = vi.fn<Run>().mockResolvedValue(claude())
   const ask = createClaude(persona, run)
   expect(await ask(prompt, signal)).toBe('answer')
@@ -40,19 +49,20 @@ it('T2b-B3 C1 C2 Claude disables prompt snapshots and stays read-only on first c
     expect.soft(args, call).toContain('--restricted')
     for (const [flag, value] of [
       ['--system-prompt-snapshot', 'off'],
-      ['--tools', 'Read,Glob,Grep'],
+      ['--tools', 'Read,Glob,Grep,Edit,Write,Bash,WebSearch,WebFetch'],
+      ['--permission-mode', 'auto'],
       ['--permission-prompts', 'none'],
       ['--disallowedTools', 'Read(**/.env*)'],
     ]) {
       const index = args.indexOf(flag)
       expect.soft(args.slice(index, index + 2), call).toEqual([flag, value])
     }
-    // Three switches and seven pairs (+ resume) leave no room for extra tools or permission bypasses.
-    expect.soft(args, call).toHaveLength(i ? 19 : 17)
+    // Three switches and eight pairs (+ resume) leave no room for extra flags.
+    expect.soft(args, call).toHaveLength(i ? 21 : 19)
   })
 })
 
-it('T2b-B1 C3 C4 Codex returns the last agent message and uses read-only -C . before resume', async () => {
+it('T3-B2a C3 C4 Codex returns the last agent message and uses workspace-write and live search on first call and resume', async () => {
   const run = vi.fn<Run>().mockResolvedValue(codex)
   const ask = createCodex(persona, run)
   expect(await ask(prompt, signal)).toBe('answer')
@@ -62,10 +72,10 @@ it('T2b-B1 C3 C4 Codex returns the last agent message and uses read-only -C . be
     expect(cmd).toBe('codex')
     expect(sig).toBe(signal)
     expect.soft(args, i ? 'resume' : 'first').toEqual([
-      'exec', '--json', '-s', 'read-only', '--skip-git-repo-check', '--ignore-user-config',
-      '--ignore-rules', '--web-search', 'disabled',
+      'exec', '--json', '-s', 'workspace-write', '--skip-git-repo-check', '--ignore-user-config',
+      '--ignore-rules', '--web-search', 'live',
       '--disable', 'apps', '--disable', 'plugins',
-      '--disable', 'view_image', '--disable', 'image_generation',
+      '--disable', 'image_generation',
       '-c', 'approval_policy=never', '-c', 'agents.enabled=false',
       '-c', 'windows.sandbox=elevated', '-c', 'project_doc_max_bytes=0',
       '-C', '.', ...(i ? ['resume', id] : []), '-',
@@ -73,7 +83,7 @@ it('T2b-B1 C3 C4 Codex returns the last agent message and uses read-only -C . be
   })
 })
 
-it('T2b-B2 Codex sends exactly persona, a blank line and prompt on first call and resume', async () => {
+it('T3-B2b Codex sends exactly persona, a blank line and prompt on first call and resume', async () => {
   const run = vi.fn<Run>().mockResolvedValue(codex)
   const ask = createCodex(persona, run)
   await ask(prompt, signal)
@@ -83,7 +93,7 @@ it('T2b-B2 Codex sends exactly persona, a blank line and prompt on first call an
   ])
 })
 
-it('C3 disables image tools and agents on first call and resume', async () => {
+it('T3-B2c C3 keeps view_image available and disables image generation and agents on first call and resume', async () => {
   const run = vi.fn<Run>().mockResolvedValue(codex)
   const ask = createCodex(persona, run)
   await ask(prompt, signal)
@@ -91,7 +101,8 @@ it('C3 disables image tools and agents on first call and resume', async () => {
   expect(run).toHaveBeenCalledTimes(2)
   run.mock.calls.forEach(([, args], i) => {
     const options = args.slice(1, i ? -3 : -1)
-    for (const [flag, value] of [['--disable','view_image'], ['--disable','image_generation'], ['-c','agents.enabled=false']])
+    expect.soft(options, i ? 'resume' : 'first').not.toContain('view_image')
+    for (const [flag, value] of [['--disable','image_generation'], ['-c','agents.enabled=false']])
       expect.soft(options.some((v,j) => v === flag && options[j+1] === value), `call ${i+1}: ${flag} ${value}`).toBe(true)
   })
 })

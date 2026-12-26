@@ -59,7 +59,7 @@ function setup() {
   return { run, usage, file }
 }
 
-it('T2-A5b U2 runs isolated Claude /usage with its own 20000 ms timeout', async () => {
+it('T3-B3b U2 runs isolated Claude /usage with its own 20000 ms timeout', async () => {
   const { run, usage, file } = setup()
   const timer = new AbortController()
   const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(timer.signal)

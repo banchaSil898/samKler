@@ -86,14 +86,21 @@ export function createRoom({ everyone, maxReplies, agents, usage, save, ...optio
       .join('\n')
     let answer: string
     try {
-      answer = await unlessStopped(agent.ask(prompt, signal), signal)
+      const call = agent.ask(prompt, signal)
+      // Noted on the call itself: a /stop can win the race below and hide this error.
+      call.catch(error => {
+        if (replay || !(error instanceof Error && error.name === 'SessionGone')) return
+        caughtUp.delete(agent)
+        seen.delete(agent)
+      })
+      answer = await unlessStopped(call, signal)
     } catch (error) {
-      if (replay || !(error instanceof Error && error.name === 'SessionGone')) throw error
-      // The CLI lost its session: start a fresh one with the replay, within the same reply.
-      caughtUp.delete(agent)
-      seen.delete(agent)
+      // The CLI lost its session: start a fresh one with the replay, within the same reply, unless stopped.
+      if (replay || signal.aborted || !(error instanceof Error && error.name === 'SessionGone')) throw error
       return ask(agent, signal)
     }
+    // Stopped just as the answer arrived: it is never shown, so this turn's lines are not done with.
+    if (signal.aborted) return answer
     seen.set(agent, end)
     caughtUp.add(agent)
     persist()
@@ -104,6 +111,12 @@ export function createRoom({ everyone, maxReplies, agents, usage, save, ...optio
     const named = agents.filter(agent => startsWithName(text, agent.aliases)).slice(0, 1)
     if (named.length) return named
     return startsWithName(text, everyone) ? [...agents] : []
+  }
+
+  // A restored command with no answer: the app closed mid-job. Without a note the AI would carry it out later.
+  const last = history.at(-1)
+  if (last?.name === 'Tor' && pickAgents(last).length) {
+    history.push({ name: 'SamKler', text: 'คำสั่งก่อนหน้าถูกหยุดกลางคัน อย่าทำต่อถ้า Tor ไม่ได้สั่งซ้ำ' })
   }
 
   async function handle(message: Incoming, signal: AbortSignal) {
@@ -119,7 +132,8 @@ export function createRoom({ everyone, maxReplies, agents, usage, save, ...optio
         if (signal.aborted) return
         // Name only: a parse error's message quotes the CLI output.
         console.error(`${agent.name}: เรียก AI ไม่สำเร็จ (${error instanceof Error ? error.name : 'unknown error'})`)
-        await say(agent, 'เรียกไม่สำเร็จ ลองใหม่อีกทีนะ', signal)
+        remember({ name: 'SamKler', text: `เรียก ${agent.name} ไม่สำเร็จ งานอาจค้างครึ่งทาง อย่าทำต่อถ้า Tor ไม่ได้สั่งซ้ำ` })
+        await say(agent, 'เรียกไม่สำเร็จ อาจแก้ไฟล์ไปบางส่วนแล้ว ตรวจก่อนสั่งซ้ำ', signal)
         continue
       }
       if (!await say(agent, answer, signal)) continue
@@ -135,6 +149,8 @@ export function createRoom({ everyone, maxReplies, agents, usage, save, ...optio
   return {
     async receive(message: Incoming): Promise<void> {
       if (/^\/stop(\s|$)/i.test(message.text)) {
+        // The stopped command stays in history, so the next prompt has to say it was cancelled.
+        if ([...jobs].some(job => !job.signal.aborted)) remember({ name: 'Tor', text: '/stop ยกเลิกคำสั่งก่อนหน้า ไม่ต้องทำต่อ' })
         for (const job of jobs) job.abort()
         await say(agents[0], 'หยุดแล้ว')
         return
