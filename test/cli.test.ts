@@ -19,7 +19,7 @@ function pair(args: string[], key: string, value: string) {
   expect(args.some((a,i) => a === key && args[i+1] === value), JSON.stringify([key,value])).toBe(true)
 }
 
-it('C1 C2 Claude isolates prompt and resumes successful session', async () => {
+it('T2b-B3 C1 C2 Claude disables prompt snapshots and stays read-only on first call and resume', async () => {
   const run = vi.fn<Run>().mockResolvedValue(claude())
   const ask = createClaude(persona, run)
   expect(await ask(prompt, signal)).toBe('answer')
@@ -32,40 +32,55 @@ it('C1 C2 Claude isolates prompt and resumes successful session', async () => {
     expect(args.join(' ')).not.toContain(input)
     expect(args).toEqual(expect.arrayContaining(['-p','--strict-mcp-config']))
     pair(args,'--output-format','json')
-    pair(args,'--tools','')
     pair(args,'--setting-sources','')
     pair(args,'--system-prompt',persona)
     if (i) pair(args,'--resume',id)
     else expect(args).not.toContain('--resume')
+    const call = i ? 'resume' : 'first'
+    expect.soft(args, call).toContain('--restricted')
+    for (const [flag, value] of [
+      ['--system-prompt-snapshot', 'off'],
+      ['--tools', 'Read,Glob,Grep'],
+      ['--permission-prompts', 'none'],
+      ['--disallowedTools', 'Read(**/.env*)'],
+    ]) {
+      const index = args.indexOf(flag)
+      expect.soft(args.slice(index, index + 2), call).toEqual([flag, value])
+    }
+    // Three switches and seven pairs (+ resume) leave no room for extra tools or permission bypasses.
+    expect.soft(args, call).toHaveLength(i ? 19 : 17)
   })
 })
 
-it('C3 C4 Codex returns last agent message and keeps options before resume', async () => {
+it('T2b-B1 C3 C4 Codex returns the last agent message and uses read-only -C . before resume', async () => {
   const run = vi.fn<Run>().mockResolvedValue(codex)
   const ask = createCodex(persona, run)
   expect(await ask(prompt, signal)).toBe('answer')
   await ask('followup', signal)
   expect(run).toHaveBeenCalledTimes(2)
-  run.mock.calls.forEach(([cmd,args,input,sig], i) => {
+  run.mock.calls.forEach(([cmd,args,,sig], i) => {
     expect(cmd).toBe('codex')
     expect(sig).toBe(signal)
-    expect(args[0]).toBe('exec')
-    expect(args.at(-1)).toBe('-')
-    for (const value of [persona,prompt,'followup']) expect(args.join(' ')).not.toContain(value)
-    if (i) {
-      expect(input).toBe('followup')
-      expect(args.slice(-3)).toEqual(['resume',id,'-'])
-    } else {
-      expect(input).toContain(persona)
-      expect(input).toContain(prompt)
-      expect(args).not.toContain('resume')
-    }
-    const options = args.slice(1,i ? -3 : -1)
-    expect(options).toEqual(expect.arrayContaining(['--json','--skip-git-repo-check','--ignore-user-config']))
-    pair(options,'-s','read-only')
-    pair(options,'-c','approval_policy=never')
-    for (const feature of ['shell_tool','apps','plugins']) pair(options,'--disable',feature)
+    expect.soft(args, i ? 'resume' : 'first').toEqual([
+      'exec', '--json', '-s', 'read-only', '--skip-git-repo-check', '--ignore-user-config',
+      '--ignore-rules', '--web-search', 'disabled',
+      '--disable', 'apps', '--disable', 'plugins',
+      '--disable', 'view_image', '--disable', 'image_generation',
+      '-c', 'approval_policy=never', '-c', 'agents.enabled=false',
+      '-c', 'windows.sandbox=elevated', '-c', 'project_doc_max_bytes=0',
+      '-C', '.', ...(i ? ['resume', id] : []), '-',
+    ])
   })
+})
+
+it('T2b-B2 Codex sends exactly persona, a blank line and prompt on first call and resume', async () => {
+  const run = vi.fn<Run>().mockResolvedValue(codex)
+  const ask = createCodex(persona, run)
+  await ask(prompt, signal)
+  await ask('followup', signal)
+  expect(run.mock.calls.map(([, , input]) => input)).toEqual([
+    `${persona}\n\n${prompt}`, `${persona}\n\nfollowup`,
+  ])
 })
 
 it('C3 disables image tools and agents on first call and resume', async () => {
@@ -135,15 +150,17 @@ describe.each([
   { name: 'Claude', create: createClaude, output: claude(), flag: '--resume', missing: missingClaude, wrong: missingCodex },
   { name: 'Codex', create: createCodex, output: codex, flag: 'resume', missing: missingCodex, wrong: missingClaude },
 ])('$name', ({ create, output, flag, missing, wrong }) => {
-  it('S1 resumes on first call and stores the returned id for the next process', async () => {
+  it('S1 resumes with the current persona and stores the returned id for the next process', async () => {
     const store = { session: other }
     const run = vi.fn<Run>().mockResolvedValue(output)
     expect(await create(persona, run, store)(prompt, signal)).toBe('answer')
     pair(run.mock.calls[0][1], flag, other)
-    expect(run.mock.calls[0][2]).toBe(prompt)
+    expect.soft(run.mock.calls[0][2]).toBe(create === createCodex ? `${persona}\n\n${prompt}` : prompt)
     expect(store.session).toBe(id)
-    await create(persona, run, store)('next', signal)
+    await create('updated persona', run, store)('next', signal)
     pair(run.mock.calls[1][1], flag, id)
+    if (create === createCodex) expect(run.mock.calls[1][2]).toBe('updated persona\n\nnext')
+    else pair(run.mock.calls[1][1], '--system-prompt', 'updated persona')
   })
 
   it('S1 populates an empty store only after a valid reply', async () => {

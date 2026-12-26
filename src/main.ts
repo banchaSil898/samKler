@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-import { mkdirSync, readFileSync } from 'node:fs'
-import { homedir, tmpdir } from 'node:os'
+import { readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { clearLine, createInterface, cursorTo } from 'node:readline'
 import { styleText } from 'node:util'
@@ -15,6 +15,8 @@ type Config = { everyone: string[]; maxReplies: number; claude: AgentConfig; cod
 
 const config: Config = JSON.parse(readFileSync(new URL('../samkler.config.json', import.meta.url), 'utf8'))
 const folder = process.cwd()
+// Windows would otherwise run a claude.exe or taskkill.exe that the folder itself contains.
+process.env.NoDefaultCurrentDirectoryInExePath = '1'
 const dir = chatDir(folder, homedir())
 let release: () => void
 try {
@@ -30,10 +32,7 @@ process.on('exit', () => {
 })
 const statePath = join(dir, 'state.json')
 
-// shortcut: T1 runs the CLIs in an empty folder so they neither read the project nor load its CLAUDE.md/AGENTS.md, T2 switches to the chat's folder.
-const workspace = join(tmpdir(), 'samkler-workspace')
-mkdirSync(workspace, { recursive: true })
-const run = createRun(workspace)
+const run = createRun(folder)
 const usage = createUsage({ claudeName: config.claude.name, codexName: config.codex.name, run, sessionsDir: join(homedir(), '.codex', 'sessions') })
 
 const rl = createInterface({ input: process.stdin, output: process.stdout, prompt: 'Tor> ' })

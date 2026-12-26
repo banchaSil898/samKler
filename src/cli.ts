@@ -4,7 +4,8 @@ export type Run = (command: string, args: string[], input: string, signal: Abort
 export type Ask = (prompt: string, signal: AbortSignal) => Promise<string>
 
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
-const TIMEOUT_MS = 180_000
+// Reading code takes many tool calls. /stop ends a call early.
+const TIMEOUT_MS = 600_000
 export const isUuid = (id: unknown) => typeof id === 'string' && UUID.test(id)
 
 export type SessionStore = { session?: string }
@@ -23,8 +24,13 @@ export function createClaude(persona: string, run: Run, store: SessionStore = {}
   return async (prompt, signal) => {
     const session = isUuid(store.session) ? store.session : undefined
     const args = [
-      '-p', '--output-format', 'json', '--tools', '', '--strict-mcp-config',
+      '-p', '--output-format', 'json', '--strict-mcp-config',
       '--setting-sources', '', '--system-prompt', persona,
+      // Read-only, confined to the chat's folder, secrets in .env files denied.
+      '--restricted', '--tools', 'Read,Glob,Grep', '--permission-prompts', 'none',
+      '--disallowedTools', 'Read(**/.env*)',
+      // A resumed session would otherwise keep the persona it was started with.
+      '--system-prompt-snapshot', 'off',
       ...(session ? ['--resume', session] : []),
     ]
     let output: string
@@ -45,15 +51,24 @@ export function createCodex(persona: string, run: Run, store: SessionStore = {})
     // Restored from disk and passed through a shell on Windows, so only a UUID may reach the command line.
     const session = isUuid(store.session) ? store.session : undefined
     const args = [
+      // shortcut: read-only stops writes but not reads, so Codex can open any file on this machine.
       'exec', '--json', '-s', 'read-only', '--skip-git-repo-check', '--ignore-user-config',
-      '--disable', 'shell_tool', '--disable', 'apps', '--disable', 'plugins',
+      '--ignore-rules', '--web-search', 'disabled',
+      '--disable', 'apps', '--disable', 'plugins',
       '--disable', 'view_image', '--disable', 'image_generation',
       '-c', 'approval_policy=never', '-c', 'agents.enabled=false',
+      // With the user config ignored, Windows has no sandbox set and refuses every command.
+      '-c', 'windows.sandbox=elevated',
+      // The folder's AGENTS.md is for developing it, not a role in this chat.
+      '-c', 'project_doc_max_bytes=0',
+      // A resumed session would otherwise stay in the folder it started in. Relative, so no path reaches the shell.
+      '-C', '.',
       ...(session ? ['resume', session] : []), '-',
     ]
     let output: string
     try {
-      output = await run('codex', args, session ? prompt : `${persona}\n\n${prompt}`, signal)
+      // Sent every turn, so a resumed session learns of persona changes.
+      output = await run('codex', args, `${persona}\n\n${prompt}`, signal)
     } catch (error) {
       throw sessionGone(error, store, session, /no rollout found for thread id/)
     }

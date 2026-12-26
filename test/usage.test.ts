@@ -38,6 +38,7 @@ it('U4 rejects error text in place of a reset date', async () => {
 
 let root: string
 afterEach(() => {
+  vi.restoreAllMocks()
   vi.useRealTimers()
   rmSync(root, { recursive: true, force: true })
 })
@@ -58,11 +59,15 @@ function setup() {
   return { run, usage, file }
 }
 
-it('U2 runs isolated Claude /usage', async () => {
+it('T2-A5b U2 runs isolated Claude /usage with its own 20000 ms timeout', async () => {
   const { run, usage, file } = setup()
+  const timer = new AbortController()
+  const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(timer.signal)
   file(valid)
   await usage()
   expect(run).toHaveBeenCalledExactlyOnceWith('claude', expect.any(Array), '/usage', expect.any(AbortSignal))
+  expect(timeout).toHaveBeenCalledExactlyOnceWith(20_000)
+  expect(run.mock.calls[0][3]).toBe(timer.signal)
   const args = run.mock.calls[0][1]
   expect(args).toEqual(expect.arrayContaining(['-p','--strict-mcp-config','--no-session-persistence']))
   for (const [flag, value] of [['--output-format','json'], ['--tools',''], ['--setting-sources','']]) {
