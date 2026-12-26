@@ -44,12 +44,24 @@ it.each([
   ['T4-03', 'เฮ้พวกมึง', ['Tony', 'Steve']],
   ['T4-04', 'ลองพูด เฮ้พวก', []],
   ['T4-05', 'พวกมึง', ['Tony', 'Steve']],
+  ['T5-01', '@both', ['Tony', 'Steve']],
+  ['T5-02', '  @BoTh ช่วยดู', ['Tony', 'Steve']],
+  ['T5-03', 'both', ['Tony', 'Steve']],
+  ['T5-04', '@bothช่วยดู', ['Tony', 'Steve']],
+  ['T5-05', '@bothers', []],
+  ['T5-06', '@both2', []],
+  ['T5-07', '@both_x', []],
+  ['T5-08', 'ลอง @both ดู', []],
 ] as const)('%s Tor says "%s"', async (_, text, expected) => {
   const { everyone, maxReplies } = JSON.parse(readFileSync('samkler.config.json', 'utf8'))
   const { receive, order, s } = setup(maxReplies, {}, everyone)
   s.ask.mockResolvedValue('Tony ตอบต่อ') // A third reply must be capped.
   await receive(text)
   expect(order).toEqual(expected)
+})
+
+it('T5-09 config includes plain lowercase both', () => {
+  expect(JSON.parse(readFileSync('samkler.config.json', 'utf8')).everyone).toContain('both')
 })
 
 // Allow all pending promise continuations to run without sleeping.
