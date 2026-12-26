@@ -10,6 +10,15 @@ export const isUuid = (id: unknown) => typeof id === 'string' && UUID.test(id)
 
 export type SessionStore = { session?: string }
 
+export type Setting = { model?: string; effort?: string }
+const LEVELS = ['low', 'medium', 'high', 'xhigh', 'max']
+export const EFFORTS = { claude: LEVELS, codex: [...LEVELS, 'ultra'] }
+// Settings come from a file on disk and Codex args go through a shell on Windows, so nothing else passes.
+export const isModel = (model: unknown): model is string =>
+  typeof model === 'string' && /^[a-z0-9][a-z0-9._-]{0,63}$/i.test(model)
+const isEffort = (kind: keyof typeof EFFORTS, effort: unknown): effort is string =>
+  EFFORTS[kind].includes(effort as string)
+
 // The CLI deleted or never had this session. The room retries with a replay on a fresh one.
 function sessionGone(error: unknown, store: SessionStore, resumed: string | undefined, missing: RegExp) {
   const stderr = (error as { stderr?: unknown } | null)?.stderr
@@ -20,7 +29,7 @@ function sessionGone(error: unknown, store: SessionStore, resumed: string | unde
   return gone
 }
 
-export function createClaude(persona: string, run: Run, store: SessionStore = {}): Ask {
+export function createClaude(persona: string, run: Run, store: SessionStore = {}, setting: Setting = {}): Ask {
   return async (prompt, signal) => {
     const session = isUuid(store.session) ? store.session : undefined
     const args = [
@@ -33,6 +42,8 @@ export function createClaude(persona: string, run: Run, store: SessionStore = {}
       '--disallowedTools', 'Read(**/.env*)',
       // A resumed session would otherwise keep the persona it was started with.
       '--system-prompt-snapshot', 'off',
+      ...(isModel(setting.model) ? ['--model', setting.model] : []),
+      ...(isEffort('claude', setting.effort) ? ['--effort', setting.effort] : []),
       ...(session ? ['--resume', session] : []),
     ]
     let output: string
@@ -48,7 +59,7 @@ export function createClaude(persona: string, run: Run, store: SessionStore = {}
   }
 }
 
-export function createCodex(persona: string, run: Run, store: SessionStore = {}): Ask {
+export function createCodex(persona: string, run: Run, store: SessionStore = {}, setting: Setting = {}): Ask {
   return async (prompt, signal) => {
     // Restored from disk and passed through a shell on Windows, so only a UUID may reach the command line.
     const session = isUuid(store.session) ? store.session : undefined
@@ -64,6 +75,8 @@ export function createCodex(persona: string, run: Run, store: SessionStore = {})
       '-c', 'project_doc_max_bytes=0',
       // A resumed session would otherwise stay in the folder it started in. Relative, so no path reaches the shell.
       '-C', '.',
+      ...(isModel(setting.model) ? ['-m', setting.model] : []),
+      ...(isEffort('codex', setting.effort) ? ['-c', `model_reasoning_effort=${setting.effort}`] : []),
       ...(session ? ['resume', session] : []), '-',
     ]
     let output: string

@@ -6,6 +6,7 @@ import { clearLine, createInterface, cursorTo } from 'node:readline'
 import { styleText } from 'node:util'
 import { createClaude, createCodex, createRun, isUuid, killChildren, type SessionStore } from './cli.ts'
 import { createRoom, type Agent, type Line } from './room.ts'
+import { loadSettings, saveSettings, settingsCommand } from './settings.ts'
 import { acquireLock, archiveState, chatDir, loadState, saveState, type State } from './state.ts'
 import { createLineJoiner } from './terminal.ts'
 import { createUsage } from './usage.ts'
@@ -31,6 +32,8 @@ process.on('exit', () => {
   release()
 })
 const statePath = join(dir, 'state.json')
+const settingsPath = join(dir, 'settings.json')
+const settings = loadSettings(settingsPath)
 
 const run = createRun(folder)
 const usage = createUsage({ claudeName: config.claude.name, codexName: config.codex.name, run, sessionsDir: join(homedir(), '.codex', 'sessions') })
@@ -45,8 +48,8 @@ function print(text: string) {
 }
 
 const members = [
-  { config: config.claude, create: createClaude },
-  { config: config.codex, create: createCodex },
+  { config: config.claude, create: createClaude, kind: 'claude' as const },
+  { config: config.codex, create: createCodex, kind: 'codex' as const },
 ]
 const format = ({ name, text }: Line) => {
   const color = members.find(member => member.config.name === name)?.config.color ?? 'yellow'
@@ -64,7 +67,7 @@ function start(state: State) {
   const agents: Agent[] = members.map(({ config: { name, aliases, persona }, create }) => {
     const store: SessionStore = isUuid(state.sessions[name]) ? { session: state.sessions[name] } : {}
     stores.set(name, store)
-    const ask = create(persona, run, store)
+    const ask = create(persona, run, store, settings[name] ??= {})
     return {
       name,
       aliases,
@@ -117,6 +120,17 @@ rl.on('line', createLineJoiner(text => {
     start(loadState(statePath))
     return print('เริ่มเรื่องใหม่แล้ว เรื่องเก่าเก็บสำรองไว้')
   }
+  const before = JSON.stringify(settings)
+  const reply = settingsCommand(text, members.map(member => ({ ...member.config, kind: member.kind })), config.everyone, settings)
+  if (reply !== undefined) {
+    try {
+      // Only a real change rewrites the file, so a query or typo never wipes a hand-edited one.
+      if (JSON.stringify(settings) !== before) saveSettings(settingsPath, settings)
+    } catch {
+      console.error('บันทึกการตั้งค่าไม่สำเร็จ')
+    }
+    return print(reply)
+  }
   send(text)
 }))
 // Ctrl+C stops the AIs first, and quits only when nothing is running.
@@ -127,7 +141,7 @@ const state = loadState(statePath)
 start(state)
 const { claude, codex } = config
 console.log(styleText('bold', `SamKler · ${folder}`))
-console.log(styleText('dim', `เรียก ${claude.aliases[1]}/${codex.aliases[1]}/${config.everyone[0]} ที่ต้นข้อความ · /stop /usage /new /exit · Ctrl+C หยุดหรือออก`))
+console.log(styleText('dim', `เรียก ${claude.aliases[1]}/${codex.aliases[1]}/${config.everyone[0]} ที่ต้นข้อความ · /model /effort /stop /usage /new /exit · Ctrl+C หยุดหรือออก`))
 if (state.history.length) {
   console.log(styleText('dim', `คุยต่อจากเดิม ${state.history.length} ข้อความ ล่าสุด:`))
   for (const line of state.history.slice(-5)) console.log(format(line))

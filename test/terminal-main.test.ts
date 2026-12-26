@@ -10,6 +10,7 @@ const release = vi.fn()
 const acquireLock = vi.fn(() => release)
 const killChildren = vi.fn()
 const mkdirSync = vi.fn()
+let settingsDisk: string | undefined
 const readdir = vi.fn(async () => [])
 const folder = 'project/chat & code'
 const createRun = vi.fn()
@@ -26,7 +27,10 @@ vi.mock('node:path', () => ({ join: (...parts: string[]) => parts.join('/') }))
 vi.mock('node:util', () => ({ styleText: (_color: string, text: string) => text }))
 vi.mock('node:fs', () => ({
   mkdirSync, readdirSync: () => [],
-  readFileSync: () => JSON.stringify({
+  writeFileSync: (path: string, data: string) => {
+    if (path === 'chat/settings.json') settingsDisk = data
+  },
+  readFileSync: (path: string) => path === 'chat/settings.json' ? settingsDisk : JSON.stringify({
     claude: { name: 'Tony', aliases: ['Tony', 'T'], persona: 'Tony role' },
     codex: { name: 'Steve', aliases: ['Steve', 'S'], persona: 'Steve role' }, everyone: ['All'], maxReplies: 2,
   }),
@@ -43,6 +47,7 @@ vi.mock('../src/state.ts', () => ({
 }))
 
 beforeEach(() => {
+  settingsDisk = undefined
   vi.resetModules()
   vi.clearAllMocks()
   createRun.mockReset()
@@ -278,4 +283,77 @@ it('M4 R10 R11 Ctrl+C stops pending work and errors log no chat or stderr', asyn
   await Promise.resolve()
   expect(console.error).toHaveBeenCalledExactlyOnceWith('Error')
   expect(JSON.stringify(vi.mocked(console.log).mock.calls)).not.toContain('PRIVATE')
+})
+
+it('T6-M4/M7-disk preserves malformed JSON on query and refusal', async () => {
+  settingsDisk = '{"Steve":'
+  await import('../src/main.ts')
+  for (const command of ['/model', '/effort S invalid']) {
+    settingsDisk = '{"Steve":'
+    rl.emit('line', command)
+    expect.soft(settingsDisk, command).toBe('{"Steve":')
+  }
+})
+
+it('T6-M8-write warns on write failure and keeps the next call usable', async () => {
+  const calls = recordRuns()
+  const saveSettings = vi.fn(() => { throw Error('EACCES private-path') })
+  vi.doMock('../src/settings.ts', async original => ({
+    ...await original<typeof import('../src/settings.ts')>(), loadSettings: () => ({}), saveSettings,
+  }))
+  try {
+    await import('../src/main.ts')
+    rl.emit('line', '/model S GPT-X')
+    expect(saveSettings).toHaveBeenCalledOnce()
+    expect(console.error).toHaveBeenCalledWith('บันทึกการตั้งค่าไม่สำเร็จ')
+    expect(receive).not.toHaveBeenCalled()
+    await createRoom.mock.calls[0][0].agents.find(a => a.name === 'Steve')!.ask('hello', new AbortController().signal)
+    expect(calls[0].args).toContain('GPT-X')
+  } finally {
+    vi.doUnmock('../src/settings.ts')
+  }
+})
+
+it('T6-M8-help advertises both commands on startup', async () => {
+  await import('../src/main.ts')
+  expect(console.log).toHaveBeenCalledWith(expect.stringMatching(/(?=.*\/model\b)(?=.*\/effort\b)/))
+})
+
+it('T6-M8-chat loads settings, handles commands outside history and retains changes across /new', async () => {
+  const calls = recordRuns()
+  const loadSettings = vi.fn(() => ({ Tony: { model: 'Opus' } }))
+  const saveSettings = vi.fn()
+  vi.doMock('../src/settings.ts', async original => ({
+    ...await original<typeof import('../src/settings.ts')>(), loadSettings, saveSettings,
+  }))
+  try {
+    const room = await vi.importActual<typeof import('../src/room.ts')>('../src/room.ts')
+    const start = (options: RoomOptions) => ({ receive: vi.fn(room.createRoom(options).receive) })
+    createRoom.mockImplementationOnce(start).mockImplementationOnce(start)
+    await import('../src/main.ts')
+    expect.soft(loadSettings).toHaveBeenCalledWith('chat/settings.json')
+    for (const command of ['/model', '/model @S GPT-X', '/effort T max']) {
+      rl.emit('line', command)
+      await setImmediate()
+    }
+    expect.soft(calls).toHaveLength(0)
+    expect.soft(saveState.mock.calls.flatMap(([, state]) => state.history)).toEqual([])
+    expect.soft(saveSettings).toHaveBeenLastCalledWith('chat/settings.json', {
+      Tony: { model: 'Opus', effort: 'max' }, Steve: { model: 'GPT-X' },
+    })
+    expect.soft(process.stdout.write).toHaveBeenCalledWith(expect.stringContaining('Steve: model GPT-X'))
+    for (const fresh of [false, true]) {
+      if (fresh) rl.emit('line', '/new')
+      calls.length = 0
+      rl.emit('line', 'All hello')
+      await setImmediate()
+      expect(calls.map(c => c.command)).toEqual(['claude', 'codex'])
+      expect.soft(calls[0].args).toEqual(expect.arrayContaining(['--model', 'Opus', '--effort', 'max']))
+      expect.soft(calls[1].args).toContain('GPT-X')
+      expect.soft(calls[0].input).toBe('Tor: All hello')
+      expect.soft(JSON.stringify(saveState.mock.calls.at(-1)![1])).not.toMatch(/Opus|GPT-X|settings|\/model|\/effort/)
+    }
+  } finally {
+    vi.doUnmock('../src/settings.ts')
+  }
 })

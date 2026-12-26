@@ -35,6 +35,21 @@ function setup(platform: string = process.platform) {
   return { child, stop, timer, run }
 }
 
+it('T6-M3-shell drops unsafe settings before constructing the Windows resume command', async () => {
+  const session = '12345678-1234-4abc-8123-123456789abc'
+  for (const value of ['a&b', 'a|b', 'a%PATH%', 'a!x!', 'a^b', 'a"b', 'a>b', 'a\nb']) {
+    const { child, stop, run } = setup('win32')
+    const work = createCodex('persona', run, { session }, { model: value, effort: value })('hello', stop.signal)
+    const [command, options] = spawn.mock.calls.at(-1)!
+    stop.abort()
+    child.emit('close', null)
+    await expect(work).rejects.toBe(stop.signal.reason)
+    expect(options.shell).toBe(true)
+    expect(command).not.toContain(value)
+    expect(command.endsWith(` -C . resume ${session} -`)).toBe(true)
+  }
+})
+
 it('T2-A1 T2-A4 starts Claude without a shell and preserves the Windows guard on stop', async () => {
   const { child, stop } = setup('win32')
   const folder = 'C:\\project & chat'

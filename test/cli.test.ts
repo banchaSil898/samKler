@@ -248,3 +248,49 @@ it('G5 removes only CLAUDECODE from a copy', () => {
   expect(env).toEqual(before)
   expect(copy).toStrictEqual(keep)
 })
+
+for (const [kind, create, output] of [
+  ['claude', createClaude, claude],
+  ['codex', createCodex, () => codex],
+] as const) {
+  it(`T6-M${kind === 'claude' ? 1 : 2} ${kind} reads current flags on first call and resume`, async () => {
+    const run = vi.fn<Run>().mockResolvedValue(output())
+    const setting: import('../src/cli.ts').Setting = {}
+    const ask = create(persona, run, {}, setting)
+    const isClaude = kind === 'claude'
+    const modelFlag = isClaude ? '--model' : '-m'
+    for (const [i, [model, effort]] of [
+      ['A_1.0-' + 'a'.repeat(58), 'low'], ['2', isClaude ? 'max' : 'ultra'],
+      ['', 'medium'], ['Next', ''], ['', ''],
+    ].entries()) {
+      Object.assign(setting, { model: model || undefined, effort: effort || undefined })
+      await ask(prompt, signal)
+      const args = run.mock.calls[i][1]
+      if (!isClaude) expect(args.slice(i ? -3 : -1)).toEqual(i ? ['resume', id, '-'] : ['-'])
+      const flags = isClaude ? args : args.slice(0, i ? -3 : -1)
+      if (i && isClaude) pair(args, '--resume', id)
+      if (model) pair(flags, modelFlag, model)
+      else expect(args).not.toContain(modelFlag)
+      if (effort) pair(flags, isClaude ? '--effort' : '-c', isClaude ? effort : 'model_reasoning_effort=' + effort)
+      else expect(args.join(' ')).not.toMatch(/--effort|model_reasoning_effort=/)
+      expect(args).toHaveLength((isClaude ? 19 : 26) + (i ? 2 : 0) + (model ? 2 : 0) + (effort ? 2 : 0))
+    }
+  })
+
+  it(`T6-M3 ${kind} rejects unsafe disk values and accepts corrected settings`, async () => {
+    const run = vi.fn<Run>().mockResolvedValue(output())
+    await create(persona, run)(prompt, signal)
+    const baseline = run.mock.calls[0][1]
+    for (const model of ['a&whoami', 'a b', '-flag', '.x', '_x', 'a/b', 'x'.repeat(65), ['opus'], 123]) {
+      const effort = kind === 'claude' ? 'ultra' : 'high&whoami'
+      const setting = { model, effort } as import('../src/cli.ts').Setting
+      await create(persona, run, {}, setting)(prompt, signal)
+      expect(run.mock.calls.at(-1)![1]).toEqual(baseline)
+    }
+    await create(persona, run, {}, { model: 'safe', effort: 'xhigh' })(prompt, signal)
+    const args = run.mock.calls.at(-1)![1]
+    pair(args, kind === 'claude' ? '--model' : '-m', 'safe')
+    if (kind === 'claude') pair(args, '--effort', 'xhigh')
+    else pair(args, '-c', 'model_reasoning_effort=xhigh')
+  })
+}
